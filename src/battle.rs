@@ -909,6 +909,17 @@ impl<M: Memory> Reader<'_, M> {
         keys: &mut Vec<(u64, String)>,
     ) -> io::Result<BTreeMap<String, OperatorDamage>> {
         let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
+        // Every list head and row read below must hold still until all of them are read.
+        let mut held = vec![Record {
+            address: rows + LIST_HEAD,
+            bytes: list.head.to_vec(),
+        }];
+        if !entries.is_empty() {
+            held.push(Record {
+                address: list.items + ARRAY_DATA,
+                bytes: entries.clone(),
+            });
+        }
         let mut operators = BTreeMap::new();
         let mut text = [0; MAX_KEY * 2];
         for entry in entries.chunks_exact(ROW_SIZE) {
@@ -916,18 +927,24 @@ impl<M: Memory> Reader<'_, M> {
                 keys.push((word64(entry), key.to_owned()));
                 match operators.entry(key.to_owned()) {
                     Entry::Vacant(slot) => {
-                        slot.insert(self.damage(word64(&entry[8..]))?);
+                        slot.insert(self.damage(word64(&entry[8..]), &mut held)?);
                     }
                     Entry::Occupied(_) => return Err(invalid("duplicate operator key")),
                 }
             }
         }
-        stable(
-            self.same_rows(&list, &entries)?,
-            "operator rows changed while reading",
-        )?;
-        self.same_list(rows, &list)?;
+        stable(self.still(&held)?, "operator rows changed while reading")?;
         Ok(operators)
+    }
+
+    /// Whether fields a derivation relied on still hold, compared together once it is done:
+    /// reads within 4 KiB of each other take one read. Always reads memory, even in a session.
+    fn still(&self, held: &[Record]) -> io::Result<bool> {
+        Reader {
+            session: None,
+            ..*self
+        }
+        .unchanged(&Trace(spans(held.iter())))
     }
 
     /// Whether every recorded read still returns its bytes.
@@ -941,13 +958,26 @@ impl<M: Memory> Reader<'_, M> {
                 large.resize(span.len, 0);
                 &mut large[..]
             };
-            self.read(span.start, 0, bytes)?;
-            if span
-                .parts
-                .iter()
-                .any(|(offset, expected)| bytes[*offset..*offset + expected.len()] != expected[..])
-            {
-                return Ok(false);
+            match self.read(span.start, 0, bytes) {
+                Ok(()) => {
+                    if span.parts.iter().any(|(offset, expected)| {
+                        bytes[*offset..*offset + expected.len()] != expected[..]
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                // Joining reads only saves calls and must not change an outcome: if the span
+                // cannot be read whole, compare each read by itself.
+                Err(_) if span.parts.len() > 1 => {
+                    for (offset, expected) in &span.parts {
+                        let part = &mut bytes[..expected.len()];
+                        self.read(span.start, *offset as u64, part)?;
+                        if part != &expected[..] {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(true)
@@ -1279,7 +1309,8 @@ impl<M: Memory> Reader<'_, M> {
         Ok(std::str::from_utf8(&storage[..length]).expect("validated ASCII"))
     }
 
-    fn damage(&self, row: u64) -> io::Result<OperatorDamage> {
+    /// The list pointer and list head the counters were read through join `held`.
+    fn damage(&self, row: u64, held: &mut Vec<Record>) -> io::Result<OperatorDamage> {
         let types = field64(
             &self.fields::<{ DAMAGE as usize + 8 }>(row, "CharAdvancedStats", "")?,
             DAMAGE,
@@ -1299,11 +1330,14 @@ impl<M: Memory> Reader<'_, M> {
             elemental: at(5)?,
             healing: at(4)?,
         };
-        stable(
-            self.ptr(row, DAMAGE)? == types,
-            "damage list changed while reading",
-        )?;
-        self.same_list(types, &list)?;
+        held.push(Record {
+            address: row + DAMAGE,
+            bytes: types.to_le_bytes().to_vec(),
+        });
+        held.push(Record {
+            address: types + LIST_HEAD,
+            bytes: list.head.to_vec(),
+        });
         Ok(damage)
     }
 
