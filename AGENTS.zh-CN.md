@@ -10,7 +10,7 @@
 
 采集器是单个二进制 crate。其模块都在 `src/main.rs` 中声明，跨模块共享的条目用 `pub(crate)`。
 
-1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。无客户端时每 500 ms 检查一次。连接后由读取线程在采样前检查目标。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
+1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。无客户端时每 500 ms 检查一次。连接后，两个读取线程在每次读取前通过读取句柄查询客户端的退出码，统计线程每秒重新做一次进程发现：Proton 下一次进程快照约占 wineserver 3 ms，一次退出码查询约 5 µs。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
 2. `Monitor::step()` 管理连接。`Reporter` 在提示变化时打印，`Stream::dispatch` 按顺序发送每次阶段变化，包括同一批提权消息内的所有变化。遇到新 PID 时，`Game::attach()` 依次执行：
    1. 打开受限查询句柄。
    2. 检查映像文件名、映像位于本地磁盘（盘符路径且该盘不是 `DRIVE_REMOTE`，在打开文件之前检查）、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。任一项不通过、没有有效签名，或查询句柄被 Win32 `5` 拒绝的进程都按 `Unsupported` 处理，绝不致命：任何程序都可以取这个名字。

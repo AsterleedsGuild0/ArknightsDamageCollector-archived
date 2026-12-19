@@ -22,6 +22,9 @@ use std::{
 use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
 
 pub(crate) const BATCH: usize = 8;
+/// While attached, the game's exit is checked through its handle at every read; a second
+/// client, which only a process snapshot reveals, is looked for this often.
+const DISCOVERY: Duration = Duration::from_secs(1);
 // Bound the response time to a new frequency or Stop, even at one sample per second.
 pub(crate) const CONTROL_POLL: Duration = Duration::from_millis(20);
 
@@ -222,7 +225,7 @@ impl Sampler {
             Some(CameraReader::start(
                 Link::open(config.token)?,
                 move |target: &crate::battle::CameraTarget| {
-                    if !matches!(windows::discover()?, Target::Game(current) if current == pid) {
+                    if !reader.running()? {
                         return Err(io::ErrorKind::NotConnected.into());
                     }
                     let key = CameraKey {
@@ -237,11 +240,20 @@ impl Sampler {
             None
         };
         let mut decoder = Decoder::default();
+        let mut discovered = Instant::now();
         Self::spawn(schedule, move || {
-            match windows::discover() {
-                Ok(Target::Game(current)) if current == pid => {}
-                Ok(_) => return Ok(None),
-                Err(error) => return Err(crate::stage("discover_process", error)),
+            if discovered.elapsed() >= DISCOVERY {
+                match windows::discover() {
+                    Ok(Target::Game(current)) if current == pid => discovered = Instant::now(),
+                    Ok(_) => return Ok(None),
+                    Err(error) => return Err(crate::stage("discover_process", error)),
+                }
+            }
+            if !game
+                .running()
+                .map_err(|error| crate::stage("discover_process", error))?
+            {
+                return Ok(None);
             }
             let snapshot = if let Some(camera) = &camera {
                 let result = decoder.sample_stats(&*game, game.image());
