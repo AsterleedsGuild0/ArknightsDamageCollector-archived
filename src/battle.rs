@@ -673,54 +673,47 @@ struct Reader<'a, M> {
     session: Option<&'a Session>,
 }
 
-/// One read and the bytes it returned, by the object it was read from.
+/// One read and the bytes it returned.
 struct Record {
-    base: u64,
-    offset: u64,
+    address: u64,
     bytes: Vec<u8>,
 }
 
-/// Several reads of one object taken again at once. Fields of one object lie in one
-/// allocation, so the bytes between two of them can be read too; reads of different objects
-/// are never joined.
+/// Reads close together taken again at once, possibly of different objects.
 struct Span {
     start: u64,
     len: usize,
     parts: Vec<(usize, Vec<u8>)>,
 }
 
+/// A span this short touches at most two pages, the first holding its first read and the last
+/// its last one, so reading the bytes between reads never touches an unmapped page.
 const SPAN_LIMIT: u64 = 4096;
 
 fn spans<'r>(records: impl Iterator<Item = &'r Record>) -> Vec<Span> {
     let mut records: Vec<_> = records.collect();
-    records.sort_by_key(|record| (record.base, record.offset));
-    let mut spans: Vec<(u64, Span)> = Vec::new();
+    records.sort_by_key(|record| record.address);
+    let mut spans: Vec<Span> = Vec::new();
     for record in records {
-        let start = record.base + record.offset;
+        let start = record.address;
         let end = start + record.bytes.len() as u64;
         match spans.last_mut() {
-            Some((base, span))
-                if *base == record.base
-                    && end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT =>
-            {
+            Some(span) if end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT => {
                 span.len = span.len.max((end - span.start) as usize);
                 span.parts
                     .push(((start - span.start) as usize, record.bytes.clone()));
             }
-            _ => spans.push((
-                record.base,
-                Span {
-                    start,
-                    len: record.bytes.len(),
-                    parts: vec![(0, record.bytes.clone())],
-                },
-            )),
+            _ => spans.push(Span {
+                start,
+                len: record.bytes.len(),
+                parts: vec![(0, record.bytes.clone())],
+            }),
         }
     }
-    spans.into_iter().map(|(_, span)| span).collect()
+    spans
 }
 
-/// The bytes a derivation was read from, to be compared again in one read per object.
+/// The bytes a derivation was read from, to be compared again in one read per span.
 struct Trace(Vec<Span>);
 
 struct Fetched {
@@ -730,7 +723,7 @@ struct Fetched {
 }
 
 /// One sample's reads. The previous sample read the same objects, so their fields are fetched
-/// up front in one read per object and serve this sample's first reads. Each byte is served
+/// up front in one read per span and serve this sample's first reads. Each byte is served
 /// once: reading it again, as every recheck does, reads memory. A stale or failed fetch only
 /// leaves reads to memory. The log plans the next sample and traces derivations.
 #[derive(Default)]
@@ -1455,8 +1448,7 @@ impl<M: Memory> Reader<'_, M> {
             self.memory.read(address, buffer)?;
         }
         session.log.borrow_mut().push(Record {
-            base,
-            offset,
+            address,
             bytes: buffer.to_vec(),
         });
         Ok(())
