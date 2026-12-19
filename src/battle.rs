@@ -3583,6 +3583,24 @@ mod tests {
     }
 
     #[test]
+    fn a_battle_before_its_garrison_manager_is_registered_is_loading() {
+        let mut scene = Scene::new();
+        scene.class(0x6f_000, "OtherSingleton", "Torappu");
+        scene.u64(0x6e_000, 0x6f_000);
+        let mut decoder = Decoder::default();
+        for (count, value) in [(0, 0x73_000), (1, 0x6e_000)] {
+            scene.u32(0x71_000 + 0x20, count);
+            scene.u64(0x72_000 + ARRAY_DATA + 16, value);
+            assert!(matches!(
+                decoder.sample_stats(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Loading))
+            ));
+        }
+        scene.u64(0x72_000 + ARRAY_DATA + 16, 0x73_000);
+        live(&mut decoder, &scene);
+    }
+
+    #[test]
     fn the_garrison_manager_is_found_wherever_it_moves_in_the_singleton_store() {
         const OTHER_SINGLETON: u64 = 0x6e_000;
         // Holds the manager's class but lies past the store's count: never a candidate.

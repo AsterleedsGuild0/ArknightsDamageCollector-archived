@@ -242,12 +242,14 @@ impl<M: Memory> Reader<'_, M> {
         // first finds the same value as a scan from the start, without reading the classes of
         // the singletons before it.
         let hint = self.session.and_then(|session| session.manager_slot.get());
-        let (manager, slot) = self
-            .dictionary_value(store, 96, hint, held, |_, value| {
-                require(pointer(value), "invalid singleton")?;
-                self.class_matches(self.ptr(value, 0)?, "AutoChessGameManager", AUTO)
-            })?
-            .ok_or_else(|| invalid("missing garrison manager"))?;
+        let manager = self.dictionary_value(store, 96, hint, held, |_, value| {
+            require(pointer(value), "invalid singleton")?;
+            self.class_matches(self.ptr(value, 0)?, "AutoChessGameManager", AUTO)
+        })?;
+        // A new battle's controller can appear before the garrison manager is registered.
+        let Some((manager, slot)) = manager else {
+            return Ok(View::State(Phase::Loading));
+        };
         if let Some(session) = self.session {
             session.manager_slot.set(Some(slot));
         }
