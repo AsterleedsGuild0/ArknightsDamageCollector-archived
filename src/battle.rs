@@ -101,8 +101,13 @@ pub(crate) enum Snapshot {
 
 /// IL2CPP classes live as long as the process and never change their names. Whether a class
 /// pointer has a name is checked once; later objects of that class cost one read, not four.
+/// Type metadata links (a TypeInfo slot, a class's parent and static storage) never change
+/// once set, so each is read until it holds a value.
 #[derive(Default)]
-struct Classes(Mutex<HashMap<(u64, &'static str, &'static str), bool>>);
+struct Classes {
+    names: Mutex<HashMap<(u64, &'static str, &'static str), bool>>,
+    links: Mutex<HashMap<u64, u64>>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
@@ -767,14 +772,14 @@ impl Session {
 
 impl<M: Memory> Reader<'_, M> {
     fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
-        let class = self.ptr(root, 0)?;
+        let class = self.link(root, 0)?;
         if class == LAZY_ROOT {
             return Ok(None);
         }
         self.class(class, "BattleController", "Torappu.Battle")?;
         let (parent, statics) = self.class_links(class)?;
         self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
-        let singleton = self.ptr(parent, STATIC_FIELDS)?;
+        let singleton = self.link(parent, STATIC_FIELDS)?;
         if singleton == 0 {
             return Ok(None);
         }
@@ -832,14 +837,29 @@ impl<M: Memory> Reader<'_, M> {
         Ok(Some(battle))
     }
 
-    /// A class's parent and static field storage in one read.
+    /// A class's parent and static field storage.
     fn class_links(&self, class: u64) -> io::Result<(u64, u64)> {
-        let links =
-            self.bytes::<{ (STATIC_FIELDS - CLASS_PARENT) as usize + 8 }>(class, CLASS_PARENT)?;
         Ok((
-            word64(&links),
-            field64(&links, STATIC_FIELDS - CLASS_PARENT),
+            self.link(class, CLASS_PARENT)?,
+            self.link(class, STATIC_FIELDS)?,
         ))
+    }
+
+    /// A pointer in type metadata. Neither served from nor recorded in a session.
+    fn link(&self, base: u64, offset: u64) -> io::Result<u64> {
+        let slot = base.wrapping_add(offset);
+        if let Some(&value) = self.classes.links.lock().unwrap().get(&slot) {
+            return Ok(value);
+        }
+        let value = Reader {
+            session: None,
+            ..*self
+        }
+        .ptr(base, offset)?;
+        if value != 0 && value != LAZY_ROOT {
+            self.classes.links.lock().unwrap().insert(slot, value);
+        }
+        Ok(value)
     }
 
     fn counter_source(&self, controller: u64) -> io::Result<Option<CounterSource>> {
@@ -932,9 +952,9 @@ impl<M: Memory> Reader<'_, M> {
                 && field32(fields, PLAYER_SIDE) == battle.side
         };
         require(
-            self.ptr(battle.root, 0)? == battle.class
+            self.link(battle.root, 0)? == battle.class
                 && self.class_links(battle.class)? == (battle.parent, battle.statics)
-                && self.ptr(battle.parent, STATIC_FIELDS)? == battle.singleton
+                && self.link(battle.parent, STATIC_FIELDS)? == battle.singleton
                 && self.ptr(battle.singleton, 0)? == controller
                 && same_controller(&self.bytes(controller, 0)?)
                 && self.ptr(mode, 0)? == battle.mode_class,
@@ -1148,11 +1168,11 @@ impl<M: Memory> Reader<'_, M> {
 
     fn camera(&self, image: Image) -> io::Result<CameraPose> {
         require(image.size >= CAMERA_RVA + 8, "camera root outside module")?;
-        let class = self.ptr(image.base, CAMERA_RVA)?;
+        let class = self.link(image.base, CAMERA_RVA)?;
         self.class(class, "CameraController", "Torappu.Battle")?;
-        let parent = self.ptr(class, CLASS_PARENT)?;
+        let parent = self.link(class, CLASS_PARENT)?;
         self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
-        let statics = self.ptr(parent, STATIC_FIELDS)?;
+        let statics = self.link(parent, STATIC_FIELDS)?;
         require(pointer(statics), "invalid camera singleton storage")?;
         let controller = self.ptr(statics, 0)?;
         require(pointer(controller), "camera controller differs from root")?;
@@ -1181,10 +1201,7 @@ impl<M: Memory> Reader<'_, M> {
         require(
             held(&self.bytes(controller, 0)?) == held(&fields)
                 && native(&self.bytes(camera, 0)?) == native(&camera_fields)
-                && self.ptr(statics, 0)? == controller
-                && self.ptr(parent, STATIC_FIELDS)? == statics
-                && self.ptr(class, CLASS_PARENT)? == parent
-                && self.ptr(image.base, CAMERA_RVA)? == class,
+                && self.ptr(statics, 0)? == controller,
             "camera changed while reading",
         )?;
         let bytes = &fields[CAMERA_POSE as usize..];
@@ -1343,7 +1360,7 @@ impl<M: Memory> Reader<'_, M> {
     ) -> io::Result<bool> {
         require(pointer(class), "invalid managed class")?;
         let key = (class, name, namespace);
-        if let Some(&matches) = self.classes.0.lock().unwrap().get(&key) {
+        if let Some(&matches) = self.classes.names.lock().unwrap().get(&key) {
             return Ok(matches);
         }
         // Immutable metadata: neither served from nor recorded in a session.
@@ -1362,7 +1379,7 @@ impl<M: Memory> Reader<'_, M> {
                 break;
             }
         }
-        self.classes.0.lock().unwrap().insert(key, matches);
+        self.classes.names.lock().unwrap().insert(key, matches);
         Ok(matches)
     }
 
@@ -1950,12 +1967,19 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             initial.round_marker + 3
         );
+        // Type metadata never returns to its lazy token once set: only a new reader sees it.
         scene.u64(ROOT, LAZY_ROOT);
+        assert!(matches!(
+            Decoder::default().sample(&scene, IMAGE).unwrap(),
+            Snapshot::Waiting
+        ));
+        scene.u64(ROOT, 0x11_000);
+        scene.u64(0x13_000, 0);
         assert!(matches!(
             decoder.sample(&scene, IMAGE).unwrap(),
             Snapshot::Waiting
         ));
-        scene.u64(ROOT, 0x11_000);
+        scene.u64(0x13_000, CTRL);
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
             initial.round_marker + 4
