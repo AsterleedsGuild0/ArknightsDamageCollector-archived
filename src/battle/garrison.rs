@@ -356,13 +356,15 @@ impl<M: Memory> Reader<'_, M> {
     /// A stale card can still point at a character. Require the live slot, owning seat,
     /// card key and both directions of the card/character association to agree.
     /// `place` receives the character's fields. The card rows and each placed card's and
-    /// character's binding join `held`, which `place` may extend.
+    /// character's binding join `held`, which `place` may extend; the card index's references
+    /// join `sources`.
     pub(super) fn local_units(
         &self,
         local: &Local,
         side: u32,
         slots: &[u8],
         held: &mut Vec<Record>,
+        sources: &mut Vec<Record>,
         mut place: impl FnMut(&[u8; UNIT_FIELDS], &mut Vec<Record>) -> io::Result<()>,
     ) -> io::Result<()> {
         let center = local.id.center;
@@ -397,9 +399,8 @@ impl<M: Memory> Reader<'_, M> {
                 UNIT_BINDING.map(|(offset, len)| Record::field(unit, &unit_fields, offset, len)),
             );
         }
-        require(
-            self.ptr(center, INDEXER)? == indexer && self.ptr(indexer, CARDS)? == cards,
-            "card index changed",
-        )
+        sources.push(Record::u64(center + INDEXER, indexer));
+        sources.push(Record::u64(indexer + CARDS, cards));
+        Ok(())
     }
 }

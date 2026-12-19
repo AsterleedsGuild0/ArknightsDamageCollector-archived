@@ -3,7 +3,6 @@ mod garrison;
 use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase, board_key};
 use garrison::{Engagement, Local, View};
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
-use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,7 +56,6 @@ const TILE_DATA: u64 = 80;
 const HEIGHT_TYPE: u64 = 24;
 const MAX_UNITS: u64 = 1024;
 const MAX_MAP_SIDE: u64 = 128;
-const MAP_HASH_CHUNK: usize = 16 * 1024;
 const MAX_LEVEL: usize = 160;
 /// `CameraController` TypeInfo, active Unity camera and cached render pose.
 const CAMERA_RVA: u64 = 0x8cffe50;
@@ -125,20 +123,12 @@ struct CounterSource {
     rows: u64,
 }
 
-#[derive(Clone, Copy)]
-struct MapSource {
-    level_id: u64,
-    map: u64,
-    grid: u64,
-    tiles: u64,
-    size: (u64, u64),
-    tile_count: u64,
-    layout: u64,
-}
-
+/// A board and what it relies on: the deployments, whose change is a torn read, and the map,
+/// its source and the card index, whose change leaves the board out.
 struct Placement {
     board: Board,
-    map: MapSource,
+    deployments: Vec<Record>,
+    sources: Vec<Record>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -422,6 +412,7 @@ impl Decoder {
         // through that changed makes it a torn read. The view is a function of its bytes, so
         // only changed bytes need the full derivation, which may still find the same view.
         // Then the clock tells a forward tick (`Ok(false)`) from a rewind.
+        let tick = || Ok(reader.clock(&battle)? == (battle.frame(), battle.time()));
         let check = |joined: &Trace, source: Option<&Trace>| {
             if !reader.unchanged(joined)? {
                 stable(reader.unchanged(&collections)?, COLLECTIONS_CHANGED)?;
@@ -439,7 +430,7 @@ impl Decoder {
                     "battle changed while reading",
                 )?;
             }
-            Ok(reader.clock(&battle)? == (battle.frame(), battle.time()))
+            tick()
         };
         let state_trace = Trace(spans(viewed.iter().chain(&identity)));
         let recheck_view = || stable(check(&state_trace, None)?, "battle clock advanced");
@@ -549,7 +540,7 @@ impl Decoder {
         {
             // An unavailable board can coincide with a view switch, which the recheck reports.
             let placement = match first.board(&battle, &refs, local, &keys) {
-                Ok(Some(mut placement)) if reader.check_map(controller, placement.map).is_ok() => {
+                Ok(Some(mut placement)) => {
                     if inline_camera && !placement.board.units.is_empty() {
                         placement.board.camera = first.camera(image).ok();
                     }
@@ -558,8 +549,38 @@ impl Decoder {
                 Err(error) if torn(&error) => Err(error),
                 _ => Ok(None),
             };
+            // What the placement relies on joins the final recheck's pass. Only a change takes
+            // its exact checks: changed deployments are a torn read, a changed map, map source
+            // or card index leaves the board out.
+            let (placement, same) = match placement {
+                Ok(Some(placement)) => {
+                    let all = Trace(spans(
+                        viewed
+                            .iter()
+                            .chain(&identity)
+                            .chain(&derived)
+                            .chain(&placement.deployments)
+                            .chain(&placement.sources),
+                    ));
+                    if reader.unchanged(&all).unwrap_or(false) {
+                        (Ok(Some(placement)), tick())
+                    } else {
+                        let placement = match reader.still(&placement.deployments) {
+                            Ok(still) => stable(still, "units changed while reading").map(|()| {
+                                reader
+                                    .still(&placement.sources)
+                                    .unwrap_or(false)
+                                    .then_some(placement)
+                            }),
+                            Err(_) => Ok(None),
+                        };
+                        (placement, recheck())
+                    }
+                }
+                placement => (placement, recheck()),
+            };
             match (
-                recheck().and_then(|same| stable(same, "battle clock advanced")),
+                same.and_then(|same| stable(same, "battle clock advanced")),
                 placement,
             ) {
                 (Err(error), _) if !torn(&error) => {
@@ -1158,7 +1179,7 @@ impl<M: Memory> Reader<'_, M> {
 
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
     /// and operators not standing on a tile of the map are left out; `None` before the level
-    /// is named.
+    /// is named. What the placement relies on is held for the caller to compare again.
     fn board(
         &self,
         battle: &Battle,
@@ -1166,6 +1187,7 @@ impl<M: Memory> Reader<'_, M> {
         local: &Local,
         keys: &[(u64, String)],
     ) -> io::Result<Option<Placement>> {
+        let controller = battle.identity.controller;
         let (map, level_id) = (refs.map, refs.level_id);
         if level_id == 0 {
             return Ok(None);
@@ -1175,57 +1197,68 @@ impl<M: Memory> Reader<'_, M> {
             .to_owned();
         let fields = self.fields::<{ MAP_TILES as usize + 8 }>(map, "MapData", "Torappu")?;
         let (grid, tiles) = (field64(&fields, MAP_GRID), field64(&fields, MAP_TILES));
-        let (rows, cols) = self.grid_size(&self.fields(grid, "Int16[,]", "System")?)?;
+        let mut sources = vec![
+            Record::u64(controller + MAP_DATA, map),
+            Record::u64(controller + LEVEL_ID, level_id),
+            Record::field(map, &fields, MAP_GRID, 8),
+            Record::field(map, &fields, MAP_TILES, 8),
+        ];
+        let (rows, cols) = self.grid_size(
+            grid,
+            &self.fields(grid, "Int16[,]", "System")?,
+            &mut sources,
+        )?;
         let mut cells = vec![0; (2 * rows * cols) as usize];
         self.read(grid, ARRAY_DATA, &mut cells)?;
-        let tile_count = field64(
-            &self.fields::<{ ARRAY_LENGTH as usize + 8 }>(tiles, "TileData[]", "Torappu")?,
-            ARRAY_LENGTH,
-        );
+        let header =
+            self.fields::<{ ARRAY_LENGTH as usize + 8 }>(tiles, "TileData[]", "Torappu")?;
+        let tile_count = field64(&header, ARRAY_LENGTH);
         require(
             (1..=MAX_MAP_SIDE * MAX_MAP_SIDE).contains(&tile_count),
             "invalid map tiles",
         )?;
+        sources.push(Record::field(tiles, &header, ARRAY_LENGTH, 8));
         let mut tile_data = vec![0; (8 * tile_count) as usize];
         self.read(tiles, ARRAY_DATA, &mut tile_data)?;
         let mut units = Vec::new();
-        self.deployments(battle, refs.units, local, keys, |key, data, height| {
-            // The tile's place is the one grid cell holding its data's index.
-            let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
-            let mut places = cells
-                .chunks_exact(2)
-                .enumerate()
-                .filter(|(_, cell)| {
-                    index.is_some_and(|index| {
-                        i16::from_le_bytes([cell[0], cell[1]]) as usize == index
+        let deployments = self.deployments(
+            battle,
+            refs.units,
+            local,
+            keys,
+            &mut sources,
+            |key, data, height| {
+                // The tile's place is the one grid cell holding its data's index.
+                let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
+                let mut places = cells
+                    .chunks_exact(2)
+                    .enumerate()
+                    .filter(|(_, cell)| {
+                        index.is_some_and(|index| {
+                            i16::from_le_bytes([cell[0], cell[1]]) as usize == index
+                        })
                     })
-                })
-                .map(|(place, _)| place as u64);
-            if let (Some(place), None) = (places.next(), places.next()) {
-                units.push(UnitTile {
-                    key: key.to_owned(),
-                    col: (place % cols) as u32,
-                    row: (place / cols) as u32,
-                    height,
-                });
-            }
-        })?;
-        let mut layout = DefaultHasher::new();
-        for chunk in cells
-            .chunks(MAP_HASH_CHUNK)
-            .chain(tile_data.chunks(MAP_HASH_CHUNK))
-        {
-            layout.write(chunk);
-        }
-        let map = MapSource {
-            level_id,
-            map,
-            grid,
-            tiles,
-            size: (rows, cols),
-            tile_count,
-            layout: layout.finish(),
-        };
+                    .map(|(place, _)| place as u64);
+                if let (Some(place), None) = (places.next(), places.next()) {
+                    units.push(UnitTile {
+                        key: key.to_owned(),
+                        col: (place % cols) as u32,
+                        row: (place / cols) as u32,
+                        height,
+                    });
+                }
+            },
+        )?;
+        // The same arrays can acquire different indices or tile references in place: hold
+        // the bytes used for placement.
+        sources.push(Record {
+            address: grid + ARRAY_DATA,
+            bytes: cells,
+        });
+        sources.push(Record {
+            address: tiles + ARRAY_DATA,
+            bytes: tile_data,
+        });
         units.sort_by(|a, b| (&a.key, a.row, a.col).cmp(&(&b.key, b.row, b.col)));
         Ok(Some(Placement {
             board: Board {
@@ -1235,73 +1268,52 @@ impl<M: Memory> Reader<'_, M> {
                 units,
                 camera: None,
             },
-            map,
+            deployments,
+            sources,
         }))
     }
 
-    /// `BattleController.m_mapData` and `.<levelId>k__BackingField` in one read.
-    fn map_source(&self, controller: u64) -> io::Result<(u64, u64)> {
-        let fields = self.bytes::<{ (LEVEL_ID - MAP_DATA) as usize + 8 }>(controller, MAP_DATA)?;
-        Ok((word64(&fields), field64(&fields, LEVEL_ID - MAP_DATA)))
-    }
-
-    /// `grid` holds an `Int16[,]` header: its bounds pointer and total length.
-    fn grid_size(&self, grid: &[u8; ARRAY_LENGTH as usize + 8]) -> io::Result<(u64, u64)> {
-        let bounds = self.bytes::<32>(field64(grid, ARRAY_BOUNDS), 0)?;
+    /// `header` is the `Int16[,]` at `grid`: its bounds pointer and total length, which join
+    /// `held` with the bounds.
+    fn grid_size(
+        &self,
+        grid: u64,
+        header: &[u8; ARRAY_LENGTH as usize + 8],
+        held: &mut Vec<Record>,
+    ) -> io::Result<(u64, u64)> {
+        let at = field64(header, ARRAY_BOUNDS);
+        let bounds = self.bytes::<32>(at, 0)?;
         let (rows, cols) = (word64(&bounds), word64(&bounds[16..]));
         require(
             word32(&bounds[8..]) == 0
                 && word32(&bounds[24..]) == 0
                 && (1..=MAX_MAP_SIDE).contains(&rows)
                 && (1..=MAX_MAP_SIDE).contains(&cols)
-                && field64(grid, ARRAY_LENGTH) == rows * cols,
+                && field64(header, ARRAY_LENGTH) == rows * cols,
             "invalid map grid",
         )?;
+        held.extend([
+            Record::field(grid, header, ARRAY_BOUNDS, 8),
+            Record::field(grid, header, ARRAY_LENGTH, 8),
+            Record {
+                address: at,
+                bytes: bounds.to_vec(),
+            },
+        ]);
         Ok((rows, cols))
     }
 
-    fn check_map(&self, controller: u64, map: MapSource) -> io::Result<()> {
-        let check_source = || {
-            let fields = self.bytes::<16>(map.map, MAP_GRID)?;
-            require(
-                self.map_source(controller)? == (map.map, map.level_id)
-                    && word64(&fields) == map.grid
-                    && word64(&fields[8..]) == map.tiles
-                    && self.grid_size(&self.bytes(map.grid, 0)?)? == map.size
-                    && self.ptr(map.tiles, ARRAY_LENGTH)? == map.tile_count,
-                "map changed while reading",
-            )
-        };
-        // The source is checked after the layout: an unchanged source names the arrays just
-        // compared, which `board` read from the same source.
-        // The same arrays can acquire different indices or tile references in place.
-        // Compare the bytes used for placement, without reconstructing or retaining a grid.
-        let mut layout = DefaultHasher::new();
-        let mut buffer = [0; MAP_HASH_CHUNK];
-        let (rows, cols) = map.size;
-        for (array, length) in [
-            (map.grid, (2 * rows * cols) as usize),
-            (map.tiles, (8 * map.tile_count) as usize),
-        ] {
-            for offset in (0..length).step_by(MAP_HASH_CHUNK) {
-                let chunk = &mut buffer[..(length - offset).min(MAP_HASH_CHUNK)];
-                self.read(array, ARRAY_DATA + offset as u64, chunk)?;
-                layout.write(chunk);
-            }
-        }
-        require(layout.finish() == map.layout, "map layout changed")?;
-        check_source()
-    }
-
-    /// `manager` is the controller's unit manager reference.
+    /// `manager` is the controller's unit manager reference. Returns what the deployments
+    /// rely on, held for the caller to compare again; the map's references join `sources`.
     fn deployments(
         &self,
         battle: &Battle,
         manager: u64,
         local: &Local,
         keys: &[(u64, String)],
+        sources: &mut Vec<Record>,
         mut place: impl FnMut(&str, u64, u32),
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<Record>> {
         let controller = battle.identity.controller;
         let characters = field64(
             &self.fields::<{ CHARACTERS as usize + 8 }>(
@@ -1340,8 +1352,8 @@ impl<M: Memory> Reader<'_, M> {
             });
         }
         let mut text = [0; MAX_KEY * 2];
-        self.holding(&mut held, "units changed while reading", |held| {
-            self.local_units(local, battle.side, slots, held, |fields, held| {
+        self.deferring(&mut held, "units changed while reading", |held| {
+            self.local_units(local, battle.side, slots, held, sources, |fields, held| {
                 let id = field64(fields, UNIT_ID);
                 let key = match keys.iter().find(|(object, _)| *object == id) {
                     Some((_, key)) => key.as_str(),
@@ -1367,7 +1379,8 @@ impl<M: Memory> Reader<'_, M> {
                 held.push(Record::u64(tile + TILE_DATA, data));
                 Ok(())
             })
-        })
+        })?;
+        Ok(held)
     }
 
     fn camera(&self, image: Image) -> io::Result<CameraPose> {
@@ -3146,6 +3159,8 @@ mod tests {
         }
     }
 
+    /// From the second read of the live slots on, the local unit's slot names another object:
+    /// the unit moved after the slots were first read.
     struct Moving<'a, M> {
         scene: &'a M,
         reads: Cell<u32>,
@@ -3156,7 +3171,7 @@ mod tests {
             self.scene.read(address, bytes)?;
             if covers(address, bytes, ITEMS + ARRAY_DATA) {
                 self.reads.set(self.reads.get() + 1);
-                if self.reads.get() == 2 {
+                if self.reads.get() >= 2 {
                     *byte_at(address, bytes, ITEMS + ARRAY_DATA + 8).unwrap() ^= 8;
                 }
             }
