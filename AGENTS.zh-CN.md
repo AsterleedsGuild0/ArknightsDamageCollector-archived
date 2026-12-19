@@ -28,7 +28,7 @@
 |---|---|
 |连接或采样返回 `Unsupported`|`Monitor::reject()`：该 PID 保持 `Notice::Locked`，直到客户端退出或出现其他 PID|
 |采样时出现 `InvalidData`、`UnexpectedEof` 或 Win32 `299`/`487`/`998`|转为 `Message::InvalidFrame`，状态为 `Phase::Rechecking`，不写入|
-|读取期间只有战斗时钟前进（`Snapshot::Skipped`）|不发消息，也不算中断：像漏掉一次轮询一样丢弃本次读数，不写入，镜头目标保持不变|
+|读取被并发修改：战斗时钟前进，或列表、字典、条目在两次读取之间发生变化（`stable()`，`ErrorKind::Interrupted`）|返回 `Snapshot::Skipped`：不发消息，也不算中断；像漏掉一次轮询一样丢弃本次读数，不写入，镜头目标保持不变。镜头读取线程保留上一个镜头位姿|
 |`Snapshot::Waiting`，或连接返回 `Ok(None)`|状态为 `Phase::Loading`，下次轮询重试|
 |`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
 |其他错误，包括取消 UAC（`1223`）|致命：`run()` 返回错误，进程以退出码 1 结束|
@@ -84,14 +84,14 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 
 ## 代码约定与常用模式
 
-- 使用 rustfmt 默认格式。函数和字段用 `snake_case`，类型用 `PascalCase`。私有辅助函数名称简短，例如 `require`、`invalid`、`unsupported`、`owned`、`wide`、`stage`。不要引入 `anyhow` 或 `thiserror`。
+- 使用 rustfmt 默认格式。函数和字段用 `snake_case`，类型用 `PascalCase`。私有辅助函数名称简短，例如 `require`、`stable`、`invalid`、`unsupported`、`owned`、`wide`、`stage`。不要引入 `anyhow` 或 `thiserror`。
 - **错误处理**：统一使用 `io::Result`。程序行为取决于 `ErrorKind` 和 `raw_os_error()`，所以在错误分类完成之前不要把它转成字符串（参见 `AttachFailure::should_request_uac`、`worker::classify`）。用 `stage("snake_case_stage", err)` 补充上下文，例如 `discover_process`、`open_read_handle`、`sample_frame`、`write_capture`、`uac_channel`。采集子进程的失败通过 IPC 以 `Message::Failure { stage, os_error, detail }` 传回。
 - **解码校验**（`src/battle.rs`）：
-  - `require(cond, "static reason")` 生成 `InvalidData` 错误。
-  - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。
+  - `require(cond, "static reason")` 生成 `InvalidData` 错误；`stable(cond, "static reason")` 表示游戏在读取过程中改了这个值，生成并发修改错误（`ErrorKind::Interrupted`，见 `battle::torn`）。
+  - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。IL2CPP 类不会移动也不会改名，所以由解码器及其镜头目标共享的 `Classes` 记住每个已验证的（类指针、类名、命名空间）：之后同类对象只需读一次，而不是四次。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
   - `BattleController.playerSide` 表示战斗区域对应的阵营，不是阶段或玩家席位。读取计数前先核对卫戍协议状态、`selfPlayerIndex`、观战索引和己方是否独占统计阵营。普通战斗还要检查己方席位的 `SelfBattleRoundStatus`。观战或当前阵营归属不清时不读取计数。切回己方后恢复采集，将可能混入其他视角的计数标为估算。
-  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。仅时钟前进时返回 `Snapshot::Skipped` 而不是错误：Wine 下每次读取约 14 µs，一次数百次读取的战斗采样约有四分之一会跨过 30 Hz 的战斗时钟。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。若仅时钟前进，只省略棋盘。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
+  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。读取被并发修改不算数据错误：时钟前进，以及列表、字典、条目或单位槽位在两次读取之间变化，都用 `stable` 报告，解码器返回 `Snapshot::Skipped`。Wine 下每次读取约 15 µs，一次数百次读取的战斗采样经常会跨过 30 Hz 的战斗时钟。对局身份、状态、阵营、视角、计数来源和指针的变化仍用 `require`。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。若仅是读取被并发修改，只省略棋盘。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
   - `Reader::board` 将 `runtimeCard2Chess` 与 `UnitManager.<characters>` 中的有效槽位（`m_items` 前 `<count>` 项）交叉核对。要求 `ChessInst.playerIndex` 属于己方、阵营一致、卡片键与两个对象的 `cardUid` 一致，且 `Character` 的 ID 以 `char_` 开头。
   - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。

@@ -2,7 +2,7 @@
 //! assigned from a map area, not from the local player's seat.
 use super::{
     ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, Reader, UNIT_SIDE, invalid, pointer,
-    require, word32, word64,
+    require, stable, word32, word64,
 };
 use crate::protocol::Phase;
 use std::io;
@@ -106,7 +106,13 @@ impl<M: Memory> Reader<'_, M> {
         }
     }
 
-    fn child(&self, object: u64, offset: u64, name: &str, ns: &str) -> io::Result<u64> {
+    fn child(
+        &self,
+        object: u64,
+        offset: u64,
+        name: &'static str,
+        ns: &'static str,
+    ) -> io::Result<u64> {
         let value = self.ptr(object, offset)?;
         self.object(value, name, ns)?;
         Ok(value)
@@ -139,7 +145,7 @@ impl<M: Memory> Reader<'_, M> {
             let row = self.bytes::<24>(entries, offset)?;
             let value = word64(&row[16..]);
             if word32(&row) as i32 >= 0 && matches(word32(&row[8..]), value)? {
-                require(
+                stable(
                     self.bytes::<24>(entries, offset)? == row,
                     "dictionary entry changed",
                 )?;
@@ -147,7 +153,7 @@ impl<M: Memory> Reader<'_, M> {
                 break;
             }
         }
-        require(self.bytes::<24>(dict, 0x18)? == head, "dictionary changed")?;
+        stable(self.bytes::<24>(dict, 0x18)? == head, "dictionary changed")?;
         Ok(found)
     }
 
@@ -337,7 +343,7 @@ impl<M: Memory> Reader<'_, M> {
                 continue;
             }
             place(unit)?;
-            require(
+            stable(
                 self.bytes::<16>(list.items, offset)? == row
                     && self.number(chess, PLAYER_INDEX)? == local.id.seat
                     && self.ptr(chess, CHARACTER)? == unit

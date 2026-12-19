@@ -2,7 +2,7 @@ mod garrison;
 
 use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase, board_key};
 use garrison::{Engagement, Local, View};
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, HashSet, btree_map::Entry};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
@@ -92,10 +92,15 @@ pub(crate) enum Snapshot {
     Live(Frame),
     /// Counters were valid, but the local view was lost during the later placement read.
     Interrupted(Frame),
-    /// Only the battle clock moved during the read, so the values need not share one tick.
+    /// The game updated the battle clock or a collection while it was being read (see `torn`).
     /// Nothing was observed or invalidated: drop the read like a missed poll.
     Skipped,
 }
+
+/// IL2CPP classes live as long as the process and never change their names. A verified
+/// class pointer lets later objects of that class cost one read instead of four.
+#[derive(Default)]
+struct Classes(Mutex<HashSet<(u64, &'static str, &'static str)>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
@@ -155,6 +160,7 @@ struct CameraScope {
 /// A nonempty placement verified by statistics. Contains no pose and owns no memory handle.
 pub(crate) struct CameraTarget {
     scope: CameraScope,
+    classes: Arc<Classes>,
     // Statistics and camera checks can finish out of order. Keep both clocks monotonic
     // without replacing the target or invalidating the pose on each forward tick.
     // Taking the floor permanently revokes this target, including in-flight reads.
@@ -178,7 +184,10 @@ impl CameraTarget {
         let root = image.battle_root()?;
         let scope = &self.scope;
         require(root == scope.root, "camera battle image changed")?;
-        let reader = Reader(memory);
+        let reader = Reader {
+            memory,
+            classes: &self.classes,
+        };
         let battle = reader
             .battle(root)?
             .ok_or_else(|| invalid("camera battle unavailable"))?;
@@ -269,6 +278,7 @@ pub(crate) struct Decoder {
     camera_target: Option<Arc<CameraTarget>>,
     // While no target is active, retain the last verified (round, frame, time).
     detached_clock: Option<(u64, u32, i64)>,
+    classes: Arc<Classes>,
 }
 
 impl Decoder {
@@ -297,7 +307,10 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let result = self.read(memory, image, inline_camera, &mut verified);
+        let result = match self.read(memory, image, inline_camera, &mut verified) {
+            Err(error) if torn(&error) => Ok(Snapshot::Skipped),
+            result => result,
+        };
         // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
         if !matches!(result, Ok(Snapshot::Skipped)) {
             self.update_target(verified);
@@ -334,6 +347,7 @@ impl Decoder {
             };
             self.camera_target = Some(Arc::new(CameraTarget {
                 scope,
+                classes: Arc::clone(&self.classes),
                 floor: Mutex::new(Some(floor)),
             }));
         }
@@ -376,22 +390,23 @@ impl Decoder {
         inline_camera: bool,
         verified: &mut Option<(CameraScope, u32, i64)>,
     ) -> io::Result<Snapshot> {
-        let reader = Reader(memory);
+        let reader = Reader {
+            memory,
+            classes: &self.classes,
+        };
         let Some(battle) = reader.battle(image.battle_root()?)? else {
             self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
         let view = reader.phase(&battle)?;
-        // Ok(false) is a forward tick only: under Wine a read routinely spans one.
         let same_tick = || {
             require(reader.phase(&battle)? == view, "garrison view changed")?;
             reader.same_tick(&battle)
         };
+        let recheck_view = || stable(same_tick()?, "battle clock advanced");
         let (id, ended) = match &view {
             View::State(phase) => {
-                if !same_tick()? {
-                    return Ok(Snapshot::Skipped);
-                }
+                recheck_view()?;
                 match phase {
                     Phase::Settling => return Ok(self.settle(&battle, None)),
                     Phase::Paused => {}
@@ -401,9 +416,7 @@ impl Decoder {
                 return Ok(Snapshot::State(*phase));
             }
             View::Suspended(phase, id) => {
-                if !same_tick()? {
-                    return Ok(Snapshot::Skipped);
-                }
+                recheck_view()?;
                 self.interrupt(&battle, Some(*id));
                 return Ok(Snapshot::State(*phase));
             }
@@ -421,15 +434,11 @@ impl Decoder {
         });
         // Completion cannot seed a group from a stale table, nor reopen a finished one.
         if ended && previous.is_none() {
-            if !same_tick()? {
-                return Ok(Snapshot::Skipped);
-            }
+            recheck_view()?;
             return Ok(self.settle(&battle, Some(id)));
         }
         if !ended && previous.is_some_and(|last| last.ended) {
-            if !same_tick()? {
-                return Ok(Snapshot::Skipped);
-            }
+            recheck_view()?;
             return Ok(Snapshot::State(Phase::Settling));
         }
 
@@ -455,9 +464,7 @@ impl Decoder {
             }
             _ => BTreeMap::new(),
         };
-        if !recheck()? {
-            return Ok(Snapshot::Skipped);
-        }
+        stable(recheck()?, "battle clock advanced")?;
         if ended && operators.is_empty() {
             // Carry the original quality, but a later correction spans the lost side.
             if matches!(view, View::Finished(_)) {
@@ -582,6 +589,7 @@ impl Decoder {
                     },
                 ),
                 Ok(false) => None,
+                Err(error) if torn(&error) => None,
                 Err(_) => {
                     self.interrupted = true;
                     None
@@ -637,7 +645,10 @@ struct List {
     capacity: u64,
 }
 
-struct Reader<'a, M>(&'a M);
+struct Reader<'a, M> {
+    memory: &'a M,
+    classes: &'a Classes,
+}
 
 impl<M: Memory> Reader<'_, M> {
     fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
@@ -752,13 +763,14 @@ impl<M: Memory> Reader<'_, M> {
             let mut current = [0; MAX_ROWS * ROW_SIZE];
             let current = &mut current[..entries.len()];
             self.read(list.items, ARRAY_DATA, current)?;
-            require(current == entries, "operator rows changed while reading")?;
+            stable(current == entries, "operator rows changed while reading")?;
         }
         self.same_list(rows, &list)?;
         Ok(operators)
     }
 
-    /// Only a forward clock change can return `Ok(false)`; a rewind or a different
+    /// Only a forward clock change can return `Ok(false)`; under Wine a read of several
+    /// hundred reads spans the 30 Hz battle tick routinely. A rewind or a different
     /// controller, state or side is a discontinuity even during optional placement.
     fn same_tick(&self, battle: &Battle) -> io::Result<bool> {
         Ok(self.checked_clock(battle)? == (battle.frame(), battle.time()))
@@ -962,7 +974,7 @@ impl<M: Memory> Reader<'_, M> {
             let height = word32(&self.bytes::<4>(data, HEIGHT_TYPE)?);
             require(height <= 8, "invalid tile height")?;
             place(key, data, height);
-            require(
+            stable(
                 self.ptr(unit, UNIT_ID)? == id
                     && self.ptr(unit, ROOT_TILE)? == tile
                     && self.ptr(tile, TILE_DATA)? == data,
@@ -978,7 +990,7 @@ impl<M: Memory> Reader<'_, M> {
         let mut again = [0; 8 * MAX_UNITS as usize];
         let again = &mut again[..slots.len()];
         self.read(items, ARRAY_DATA, again)?;
-        require(
+        stable(
             again == slots
                 && self.ptr(controller, UNIT_MANAGER)? == manager
                 && self.ptr(manager, CHARACTERS)? == characters
@@ -1086,7 +1098,7 @@ impl<M: Memory> Reader<'_, M> {
             elemental: at(5)?,
             healing: at(4)?,
         };
-        require(
+        stable(
             self.ptr(row, DAMAGE)? == types,
             "damage list changed while reading",
         )?;
@@ -1126,27 +1138,36 @@ impl<M: Memory> Reader<'_, M> {
     }
 
     fn same_list(&self, object: u64, list: &List) -> io::Result<()> {
-        require(
+        stable(
             self.bytes::<16>(object, LIST_HEAD)? == list.head
                 && (list.items == 0 || self.ptr(list.items, ARRAY_LENGTH)? == list.capacity),
             "list changed while reading",
         )
     }
 
-    fn object(&self, object: u64, name: &str, namespace: &str) -> io::Result<()> {
+    fn object(&self, object: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(pointer(object), "invalid managed object")?;
         self.class(self.ptr(object, 0)?, name, namespace)
     }
 
-    fn class(&self, class: u64, name: &str, namespace: &str) -> io::Result<()> {
+    fn class(&self, class: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(
             self.class_matches(class, name, namespace)?,
             "unexpected managed type",
         )
     }
 
-    fn class_matches(&self, class: u64, name: &str, namespace: &str) -> io::Result<bool> {
+    fn class_matches(
+        &self,
+        class: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<bool> {
         require(pointer(class), "invalid managed class")?;
+        let key = (class, name, namespace);
+        if self.classes.0.lock().unwrap().contains(&key) {
+            return Ok(true);
+        }
         let names = self.bytes::<16>(class, 16)?;
         for (address, expected) in [(word64(&names), name), (word64(&names[8..]), namespace)] {
             let mut text = [0; 64];
@@ -1156,6 +1177,7 @@ impl<M: Memory> Reader<'_, M> {
                 return Ok(false);
             }
         }
+        self.classes.0.lock().unwrap().insert(key);
         Ok(true)
     }
 
@@ -1181,7 +1203,7 @@ impl<M: Memory> Reader<'_, M> {
             address <= ADDRESS_LIMIT - buffer.len() as u64,
             "invalid read extent",
         )?;
-        self.0.read(address, buffer)
+        self.memory.read(address, buffer)
     }
 }
 
@@ -1207,6 +1229,20 @@ fn require(condition: bool, reason: &'static str) -> io::Result<()> {
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
+}
+
+/// Fails with a torn read: the game changed a value while it was being read. This is not
+/// malformed data, and the next poll validates everything again.
+fn stable(condition: bool, reason: &'static str) -> io::Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(io::Error::new(ErrorKind::Interrupted, reason))
+    }
+}
+
+pub(crate) fn torn(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::Interrupted && error.raw_os_error().is_none()
 }
 
 #[cfg(test)]
@@ -2846,6 +2882,19 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_class_does_not_vouch_for_another_type() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        // The statistics object now claims the String class verified for the operator keys.
+        scene.u64(0x16_000, 0x26_000);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
     fn rejects_duplicates_wrong_owner_and_bad_damage() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -2922,31 +2971,35 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_tick_during_a_read_skips_it_without_interrupting_the_round() {
-        /// Every clock read after `trigger` returns `frame`.
-        struct Ticking<'a> {
+    fn a_concurrent_update_during_a_read_skips_it_without_interrupting_the_round() {
+        /// After `trigger` is read, every read starting at `at` sees `value` at byte `index`.
+        struct Concurrent<'a> {
             scene: &'a Scene,
             trigger: u64,
-            frame: u32,
+            at: u64,
+            index: usize,
+            value: u8,
             seen: Cell<bool>,
         }
-        impl Memory for Ticking<'_> {
+        impl Memory for Concurrent<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
                 if address == self.trigger {
                     self.seen.set(true);
                 }
-                if address == CLOCK_AT && self.seen.get() {
-                    bytes[..4].copy_from_slice(&self.frame.to_le_bytes());
+                if address == self.at && self.seen.get() {
+                    bytes[self.index] = self.value;
                 }
                 Ok(())
             }
         }
-        fn tick(scene: &Scene, trigger: u64, frame: u32) -> Ticking<'_> {
-            Ticking {
+        fn update(scene: &Scene, trigger: u64, at: u64, index: usize, value: u8) -> Concurrent<'_> {
+            Concurrent {
                 scene,
                 trigger,
-                frame,
+                at,
+                index,
+                value,
                 seen: Cell::new(false),
             }
         }
@@ -2957,16 +3010,27 @@ mod tests {
         let initial = live(&mut decoder, &scene).round_marker;
         scene.u32(0x17_000 + LIST_HEAD + 8, 2);
         let target = stats_target(&mut decoder, &scene);
-        let skipped = decoder.sample_stats(&tick(&scene, VALUES, 61), IMAGE);
-        assert!(matches!(skipped, Ok(Snapshot::Skipped)));
-        assert_eq!(crate::worker::classify(skipped).unwrap().count(), 0);
-        assert!(Arc::ptr_eq(&decoder.camera_target().unwrap(), &target));
-        let frame = live(&mut decoder, &scene);
-        assert!(!frame.estimated);
-        assert_eq!(frame.round_marker, initial);
+        for (trigger, at, index) in [
+            // The battle clock moves from frame 60 to 61.
+            (VALUES, CLOCK_AT, 0),
+            // The version of the damage list, the counter rows and the garrison singletons.
+            (VALUES, 0x1d_000 + LIST_HEAD, 12),
+            (VALUES, 0x17_000 + LIST_HEAD, 12),
+            (0x72_000 + ARRAY_DATA, 0x71_000 + 0x18, 20),
+        ] {
+            let skipped = decoder.sample_stats(&update(&scene, trigger, at, index, 61), IMAGE);
+            assert!(matches!(skipped, Ok(Snapshot::Skipped)));
+            assert_eq!(crate::worker::classify(skipped).unwrap().count(), 0);
+            assert!(Arc::ptr_eq(&decoder.camera_target().unwrap(), &target));
+            let Snapshot::Live(frame) = decoder.sample_stats(&scene, IMAGE).unwrap() else {
+                panic!("expected live statistics");
+            };
+            assert!(!frame.estimated);
+            assert_eq!(frame.round_marker, initial);
+        }
         // A rewind is still a discontinuity.
         assert!(matches!(
-            decoder.sample_stats(&tick(&scene, VALUES, 59), IMAGE),
+            decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 59), IMAGE),
             Err(error) if error.kind() == ErrorKind::InvalidData
         ));
         assert!(decoder.camera_target().is_none());
@@ -2975,7 +3039,7 @@ mod tests {
         // A status-only poll is not a failed read either.
         scene.phase(2, 0);
         assert!(matches!(
-            decoder.sample(&tick(&scene, MACHINE + 0x5c, 61), IMAGE),
+            decoder.sample(&update(&scene, MACHINE + 0x5c, CLOCK_AT, 0, 61), IMAGE),
             Ok(Snapshot::Skipped)
         ));
         assert!(matches!(

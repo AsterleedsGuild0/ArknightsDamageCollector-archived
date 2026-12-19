@@ -1,7 +1,7 @@
 //! One statistics producer per verified game, plus a latest-only camera reader for the overlay.
 //! The consumer owns stream sequencing and all output. No game read runs under the target lock.
 use crate::{
-    battle::Decoder,
+    battle::{self, Decoder},
     camera_link::Link,
     protocol::{self, CameraKey, CameraPose},
     windows::{self, Game, Target},
@@ -132,6 +132,8 @@ impl<T: Send + Sync + 'static> CameraReader<T> {
                     if !state.closed && state.revision == revision {
                         match pose {
                             Ok((key, pose)) => output.publish(key, pose),
+                            // Like a missed tick: the last pose expires on its own.
+                            Err(error) if battle::torn(&error) => {}
                             Err(_) => output.invalidate(),
                         }
                     }
@@ -448,6 +450,37 @@ mod tests {
         resume.send(3.).unwrap();
         drop(camera);
         assert_eq!(view.latest(key()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_camera_read_keeps_the_last_pose_but_a_failed_one_hides_it() -> io::Result<()> {
+        let (token, view) = Link::create(60)?;
+        let (started, probes) = mpsc::channel();
+        let (resume, gate) = mpsc::channel::<io::Result<f32>>();
+        let camera = CameraReader::start(Link::open(token)?, move |key| {
+            started.send(()).unwrap();
+            let x = gate.recv_timeout(TIMEOUT).map_err(io::Error::other)??;
+            Ok((*key, Some(pose(x))))
+        })?;
+        camera.follow(Some(Arc::new(key())));
+        probes.recv_timeout(TIMEOUT).unwrap();
+        for (result, expected) in [
+            (Ok(1.), Some(Some(pose(1.)))),
+            (
+                Err(io::Error::new(io::ErrorKind::Interrupted, "list changed")),
+                Some(Some(pose(1.))),
+            ),
+            (Err(io::ErrorKind::InvalidData.into()), None),
+        ] {
+            resume.send(result).unwrap();
+            // The next read starts only after this result was applied.
+            probes.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(view.latest(key()), expected);
+        }
+        camera.follow(None);
+        resume.send(Ok(2.)).unwrap();
+        drop(camera);
         Ok(())
     }
 
