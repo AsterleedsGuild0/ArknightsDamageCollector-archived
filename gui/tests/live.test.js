@@ -1,6 +1,7 @@
 import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
+import { linePath, smoothingBucket } from '../src/linePath';
 import { sessionAction, useLiveSorting, useRetention } from '../src/liveControls';
 import {
   dockModes,
@@ -1401,7 +1402,11 @@ test('a queued spike updates history without reviving current rates after prepar
 
 test('50 Hz trends cover ordinary and extended boss waves before rolling at five minutes', async () => {
   const { live, tick } = await liveReplay();
-  for (const [round, duration] of [[1, 90], [2, 225], [3, 301]]) {
+  for (const [round, duration] of [
+    [1, 90],
+    [2, 225],
+    [3, 301],
+  ]) {
     for (let i = 0; i <= duration * 50; i++) {
       tick(round, i / 50, i * 2, i === 1 ? 900 : 100);
     }
@@ -1942,4 +1947,42 @@ test('batched endpoints are archived in order without flashing on the live board
     [1, 120],
   ]);
   expect(live.snapshot.total).toBe(9);
+});
+
+test('smooth lines pass through every sample without overshooting a jump', () => {
+  const numbers = (d) => d.match(/-?\d+(\.\d+)?/g).map(Number);
+  expect(
+    linePath([
+      { seconds: 0, x: 0, y: 10 },
+      { seconds: 1, x: 10, y: 20 },
+    ]),
+  ).toBe('M0 10 L10 20');
+  // A rate that jumps between two samples: SVG y grows downward, from 30 to 0.
+  const step = [30, 30, 30, 0, 0, 0].map((y, i) => ({ seconds: i, x: 10 * i, y }));
+  const d = linePath(step);
+  expect(d.startsWith('M0 30 C')).toBe(true);
+  expect(d.endsWith(' 50 0')).toBe(true);
+  // A cubic Bezier stays within its control points: no dip below zero or bulge above the peak.
+  const ys = numbers(d).filter((_, i) => i % 2 === 1);
+  expect(Math.min(...ys)).toBe(0);
+  expect(Math.max(...ys)).toBe(30);
+  for (const { x, y } of step) expect(d).toContain(`${x} ${y}`);
+});
+
+test('bucketed smooth lines follow the game clock and keep the exact ends', () => {
+  const points = Array.from({ length: 101 }, (_, i) => ({
+    seconds: 100 + i / 20,
+    x: i,
+    y: i % 2 ? 40 : 0,
+  }));
+  expect(smoothingBucket(5, 100, 4)).toBe(0.125);
+  expect(smoothingBucket(80, 100, 4)).toBe(2);
+  const d = linePath(points, 1);
+  // Five whole seconds of samples become five means between the exact first and last points.
+  expect(d.match(/C/g)).toHaveLength(6);
+  expect(d.startsWith('M0 0 C')).toBe(true);
+  expect(d.endsWith(' 100 0')).toBe(true);
+  // Scrolling the window drops old samples but leaves the remaining buckets' means in place.
+  const later = linePath(points.slice(20), 1);
+  expect(later).toContain(d.split(' C')[3].split(' ').slice(-2).join(' '));
 });

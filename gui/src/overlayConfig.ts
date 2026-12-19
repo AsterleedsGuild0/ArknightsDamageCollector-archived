@@ -53,6 +53,7 @@ export const overlayDefaults = {
       width: 360,
       height: 160,
       lineWidth: 2,
+      smooth: true,
       palette: [
         '#F24891',
         '#50C5B7',

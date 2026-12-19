@@ -253,6 +253,9 @@ pub struct Curve {
     pub width: u32,
     pub height: u32,
     pub line_width: f32,
+    /// Draw each line as a monotone curve through the means of short spans of game time,
+    /// rather than straight segments between samples.
+    pub smooth: bool,
     pub palette: Vec<String>,
 }
 
@@ -330,6 +333,7 @@ impl Default for Config {
                     width: 360,
                     height: 160,
                     line_width: 2.0,
+                    smooth: true,
                     palette: [
                         "#F24891", "#50C5B7", "#49CFF5", "#FF8040", "#FFA74F", "#9534EB",
                         "#7CB342", "#FFD54F",

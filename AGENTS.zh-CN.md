@@ -88,10 +88,12 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 - **错误处理**：统一使用 `io::Result`。程序行为取决于 `ErrorKind` 和 `raw_os_error()`，所以在错误分类完成之前不要把它转成字符串（参见 `AttachFailure::should_request_uac`、`worker::classify`）。用 `stage("snake_case_stage", err)` 补充上下文，例如 `discover_process`、`open_read_handle`、`sample_frame`、`write_capture`、`uac_channel`。采集子进程的失败通过 IPC 以 `Message::Failure { stage, os_error, detail }` 传回。
 - **解码校验**（`src/battle.rs`）：
   - `require(cond, "static reason")` 生成 `InvalidData` 错误；`stable(cond, "static reason")` 表示游戏在读取过程中改了这个值，生成并发修改错误（`ErrorKind::Interrupted`，见 `battle::torn`）。
-  - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。IL2CPP 类不会移动也不会改名，所以由解码器及其镜头目标共享的 `Classes` 记住每个已验证的（类指针、类名、命名空间）：之后同类对象只需读一次，而不是四次。
+  - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。IL2CPP 类不会移动也不会改名，所以由解码器及其镜头目标共享的 `Classes` 记住每个（类指针、类名、命名空间）是否匹配：之后同类对象只需读一次，而不是四次。它还保存类型元数据链接（TypeInfo 槽、类的父类和静态存储），这些一旦设置就不再改变，所以 `link()` 只在它们还没有值时读取。
+  - 读取开销按调用次数计算，而不是按字节（Proton 下每次 `ReadProcessMemory` 约 15 µs）。对象头和要用的字段一次读完（`fields()`）；列表先一次读出类和表头，再一次读出底层数组的类、长度和各行（`list()`、`pair_list()`），复核列表时比较表头（含版本号）。
+  - 每次统计采样都在一个 `Session` 中进行：先按对象各读一次上次采样读过的对象（不会把不同对象合并成一次读取），每个预取的字节只供首次读取使用一次，所以复核总是重新读内存。预取失败或过期只会让读取回到内存。卫戍协议视角的复核会重新读取 `phase()` 读过的字节（`Trace`，每个对象一次读取），只有字节变化时才重新推导。类型元数据的读取不经过会话。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
   - `BattleController.playerSide` 表示战斗区域对应的阵营，不是阶段或玩家席位。读取计数前先核对卫戍协议状态、`selfPlayerIndex`、观战索引和己方是否独占统计阵营。普通战斗还要检查己方席位的 `SelfBattleRoundStatus`。观战或当前阵营归属不清时不读取计数。切回己方后恢复采集，将可能混入其他视角的计数标为估算。
-  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。读取被并发修改不算数据错误：时钟前进，以及列表、字典、条目或单位槽位在两次读取之间变化，都用 `stable` 报告，解码器返回 `Snapshot::Skipped`。Wine 下每次读取约 15 µs，一次数百次读取的战斗采样经常会跨过 30 Hz 的战斗时钟。对局身份、状态、阵营、视角、计数来源和指针的变化仍用 `require`。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。棋盘读取被并发修改时跳过整次轮询，除非复核发现归属已变，所以帧不会因为读取被并发修改而缺少棋盘。`CameraTarget::read` 只核对对局身份、阵营和时钟下限，并在读取镜头前后用 `same_view` 核对观战索引和卫戍协议状态机；每次统计轮询都会重新核实归属和布阵，并替换或撤销镜头目标。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
+  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。读取被并发修改不算数据错误：时钟前进，以及列表、字典、条目或单位槽位在两次读取之间变化，都用 `stable` 报告，解码器返回 `Snapshot::Skipped`。Wine 下每次读取约 15 µs，一次数百次读取的战斗采样经常会跨过 30 Hz 的战斗时钟。对局身份、状态、阵营、视角、计数来源和指针的变化仍用 `require`。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。棋盘读取被并发修改时跳过整次轮询，除非复核发现归属已变，所以帧不会因为读取被并发修改而缺少棋盘。`CameraTarget::read` 先读时钟（不得低于下限），在读取镜头前后用 `same_view` 核对观战索引和卫戍协议状态机，读完镜头后再按统计线程核实过的对局一次性核对对局身份、阵营和时钟；每次统计轮询都会重新核实归属和布阵，并替换或撤销镜头目标。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
   - `Reader::board` 将 `runtimeCard2Chess` 与 `UnitManager.<characters>` 中的有效槽位（`m_items` 前 `<count>` 项）交叉核对。要求 `ChessInst.playerIndex` 属于己方、阵营一致、卡片键与两个对象的 `cardUid` 一致，且 `Character` 的 ID 以 `char_` 开头。
   - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。
@@ -142,7 +144,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
 |`overlay/win32/src/capture.rs`|只读取 JSONL v4。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或更早的一个基准样本。同一游戏时间的镜头变化替换最新样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
 |`overlay/win32/src/config.rs`、`options.rs`|组件配置：`--config <file>` 读取的就是 GUI 保存为 `overlay` 的 camelCase JSON 对象。部分配置与默认值合并后再限制取值范围。`meter`（伤害统计）、`status`（状态行）和 `curve`（曲线图）的位置按游戏客户区内的可用范围取比例；`heads`（干员标签）跟随地块，没有独立位置。各组件均有缩放、不透明度、背景和文字样式|
-|`overlay/win32/src/view.rs`|纯布局：用绘制指令 `Op` 组成组件的 `Picture`，由 `Measure` 提供文字宽度。`view::head` 将每个选中的指标排成一行：伤害和占比的名称取自 `text.rs`，DPS 和 HPS 在两种语言中都保留缩写。名称排在一列，下一列的数值左对齐，整个标签在干员头顶居中显示。可在任意平台构建和测试|
+|`overlay/win32/src/view.rs`|纯布局：用绘制指令 `Op` 组成组件的 `Picture`，由 `Measure` 提供文字宽度。开启 `smooth`（默认开启）时，曲线图的每条线是经过各游戏时间分桶平均值的 Steffen 单调三次曲线，桶宽约 8 像素（秒数取 2 的幂，并按游戏时钟对齐，滚动时曲线不会抖动），首尾仍是精确的采样点，不会越过数据范围。`gui/src/linePath.ts` 用同样的方法画 GUI 的趋势线：可悬停的趋势图经过每个点，迷你图经过分桶平均值。`view::head` 将每个选中的指标排成一行：伤害和占比的名称取自 `text.rs`，DPS 和 HPS 在两种语言中都保留缩写。名称排在一列，下一列的数值左对齐，整个标签在干员头顶居中显示。可在任意平台构建和测试|
 |`overlay/win32/src/paint.rs`|GDI 在背景色上不透明绘制。只有颜色与背景色完全相同的像素采用背景 alpha，再将组件不透明度计入每个预乘像素。Wine 配合 xwayland-satellite 会把 alpha 为 0 的像素画成黑色，因此 alpha 最低为 1。在 Windows 上，被遮挡的像素在预乘后清零|
 |`overlay/win32/src/game.rs`|在 Windows 上，只要游戏可见且未最小化、未被隐藏，即使游戏失焦也显示组件。`covering` 每次循环只枚举一次游戏前方的窗口，按普通可见窗口的可见边框计算遮挡，跳过最小化窗口和点击穿透的分层窗口。若游戏不在窗口层叠顺序中，则隐藏组件。不以其他窗口为基准调整层叠顺序：以管理员权限的窗口作为 `hWndInsertAfter` 调用 `SetWindowPos` 可能返回错误码 5。也不将游戏设为 owner，否则会共享输入队列。Wine 下保留编辑模式之外的前台限制，以及首次显示窗口时的指针限制|
 |`overlay/win32/src/widget.rs`|每个组件或标签一个分层窗口。平时点击穿透；有独立位置的组件在编辑模式下通过鼠标捕获实现拖动（`windows-sys` 特性 `Win32_UI_Input_KeyboardAndMouse`）。`widget::Input::Press` 携带 `WM_LBUTTONDOWN` 给出的按下位置，以组件左上角为原点，作为拖动偏移量|
@@ -168,7 +170,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 - 采集器：用 `cargo test --locked -p arknights-damage-collector -- --list` 列出内置单元测试；传入测试名或模块名即可筛选。覆盖层在任意平台运行的测试有 `capture::tests`、`config::tests`、`view::tests`、`camera::tests`、`names::tests`、`options::tests`、`text::tests`；`app::tests` 仅在 Windows 上运行。GUI 的设置、系统语言、名称表和 Proton 会话测试可在 Linux 上运行（`settings::tests`、`locale::tests`、`operators::tests`、`launcher::proton::tests`）。测试名是描述行为的短句，例如 `rejects_clock_or_object_changes_during_counter_read`。
 - 安装 Qt Quick Test 后，运行 `qmltestrunner -input overlay/quickshell/tests` 即可验证 Quickshell 伤害面板，无需启动 niri 或游戏。
 - 测试夹具：
-  - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零。`Scene::board` 添加地图和单位，用于测试有效槽位、地块查找，以及省略棋盘但保留计数的情形。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
+  - `battle::tests::Scene`：基于稀疏字节表的 `Memory` 实现，读取缺失字节会返回错误，而不是零；已登记对象（对象头指向已登记的类，或列表的底层数组）内部除外：一次分配是连续的，未设置的字段在 `OBJECT_SPAN` 范围内读作零。由于读取会一次取多个字段，竞争包装按读取覆盖的地址修改结果（`covers`、`byte_at`、`patch`）；触发条件依赖首次读取顺序的测试会清空 `Decoder::plan`。`Scene::board` 添加地图和单位，用于测试有效槽位、地块查找，以及省略棋盘但保留计数的情形。`Racing` 在读取伤害后修改后续读取结果；`Denied` 总是返回 `PermissionDenied`。
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。
   - `uac::tests`：在同一进程内使用真实的本地命名管道，另外用内存数据测试消息解析器。
 - 测试不启动游戏，不弹出 UAC，不需要管理员权限，也不联网。
