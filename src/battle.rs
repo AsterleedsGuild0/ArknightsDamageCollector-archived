@@ -408,16 +408,32 @@ impl Decoder {
         };
         let from = session.log.borrow().len();
         let view = first.phase(&battle)?;
-        let trace = session.trace(from);
-        // The view is a function of the bytes it was read from: if they are unchanged, so is the
-        // view. Only a change needs the full derivation, which may still find the same view.
-        let same_tick = || {
-            if !reader.unchanged(&trace)? {
-                require(reader.phase(&battle)? == view, "garrison view changed")?;
+        let viewed = session.records(from);
+        let identity = battle.held();
+        let trace = Trace(spans(viewed.iter()));
+        let identity_trace = Trace(spans(identity.iter()));
+        // A recheck compares the battle's identity, the bytes the view was derived from and,
+        // for counters, their source in one joined pass. Unchanged, they hold what the exact
+        // checks verify; only a change takes those, in order. The view is a function of its
+        // bytes, so only changed bytes need the full derivation, which may still find the same
+        // view. Then the clock tells a forward tick (`Ok(false)`) from a rewind.
+        let check = |joined: &Trace, source: Option<&Trace>| {
+            if !reader.unchanged(joined)? {
+                if let Some(source) = source {
+                    require(reader.unchanged(source)?, "counter source changed")?;
+                }
+                if !reader.unchanged(&trace)? {
+                    require(reader.phase(&battle)? == view, "garrison view changed")?;
+                }
+                require(
+                    reader.unchanged(&identity_trace)?,
+                    "battle changed while reading",
+                )?;
             }
-            reader.same_tick(&battle)
+            Ok(reader.clock(&battle)? == (battle.frame(), battle.time()))
         };
-        let recheck_view = || stable(same_tick()?, "battle clock advanced");
+        let state_trace = Trace(spans(viewed.iter().chain(&identity)));
+        let recheck_view = || stable(check(&state_trace, None)?, "battle clock advanced");
         let (id, ended) = match &view {
             View::State(phase) => {
                 recheck_view()?;
@@ -459,20 +475,14 @@ impl Decoder {
         // A vanished side at END is evidence for carry-forward only. Do not follow
         // a logger which may already be filtering for a different player.
         let controller = battle.identity.controller;
+        let mut derived = Vec::new();
         let source = match view {
-            View::Local(_) => first.counter_source(controller, refs.logger)?,
+            View::Local(_) => first.counter_source(controller, refs.logger, &mut derived)?,
             _ => None,
         };
-        let recheck = || {
-            if matches!(view, View::Local(_)) {
-                let logger = reader.ptr(controller, LOGGER)?;
-                require(
-                    reader.counter_source(controller, logger)? == source,
-                    "counter source changed",
-                )?;
-            }
-            same_tick()
-        };
+        let source_trace = Trace(spans(derived.iter()));
+        let joined = Trace(spans(viewed.iter().chain(&identity).chain(&derived)));
+        let recheck = || check(&joined, Some(&source_trace));
         let table = source.filter(|s| s.rows != 0);
         let mut keys = Vec::new();
         let operators = match table {
@@ -659,6 +669,28 @@ struct Battle {
 }
 
 impl Battle {
+    /// What `checked_clock` verifies of the battle's identity, as held reads: the singleton
+    /// slot, the controller's identity fields and the game mode's class. Its type links are
+    /// cached and never change.
+    fn held(&self) -> Vec<Record> {
+        let Identity {
+            controller,
+            native,
+            level,
+            mode,
+        } = self.identity;
+        vec![
+            Record::u64(self.singleton, controller),
+            Record::u64(controller, self.class),
+            Record::u64(controller + NATIVE, native),
+            Record::u32(controller + PLAYER_SIDE, self.side),
+            Record::u64(controller + LEVEL, level),
+            Record::u64(controller + GAME_MODE, mode),
+            Record::u32(controller + STATE, self.state),
+            Record::u64(mode, self.mode_class),
+        ]
+    }
+
     fn frame(&self) -> u32 {
         word32(&self.tick)
     }
@@ -702,13 +734,21 @@ struct Reader<'a, M> {
 }
 
 /// One read and the bytes it returned.
+#[derive(Clone)]
 struct Record {
     address: u64,
     bytes: Vec<u8>,
 }
 
 impl Record {
-    fn word(address: u64, value: u64) -> Self {
+    fn u64(address: u64, value: u64) -> Self {
+        Self {
+            address,
+            bytes: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    fn u32(address: u64, value: u32) -> Self {
         Self {
             address,
             bytes: value.to_le_bytes().to_vec(),
@@ -813,8 +853,9 @@ impl Session {
         true
     }
 
-    fn trace(&self, from: usize) -> Trace {
-        Trace(spans(self.log.borrow()[from..].iter()))
+    /// The reads logged since `from`.
+    fn records(&self, from: usize) -> Vec<Record> {
+        self.log.borrow()[from..].to_vec()
     }
 
     /// Every object this sample read, by address.
@@ -927,8 +968,15 @@ impl<M: Memory> Reader<'_, M> {
         Ok(value)
     }
 
-    /// `logger` is the controller's logger reference.
-    fn counter_source(&self, controller: u64, logger: u64) -> io::Result<Option<CounterSource>> {
+    /// `logger` is the controller's logger reference. The fields the source is derived from,
+    /// including each object's class, join `held`: unchanged, they give the same source.
+    fn counter_source(
+        &self,
+        controller: u64,
+        logger: u64,
+        held: &mut Vec<Record>,
+    ) -> io::Result<Option<CounterSource>> {
+        held.push(Record::u64(controller + LOGGER, logger));
         if logger == 0 {
             return Ok(None);
         }
@@ -938,17 +986,17 @@ impl<M: Memory> Reader<'_, M> {
             field64(&fields, OWNER) == controller,
             "battle logger has a different owner",
         )?;
+        held.extend([0, OWNER, STATS].map(|offset| Record::field(logger, &fields, offset, 8)));
         let stats = field64(&fields, STATS);
         if stats == 0 {
             return Ok(None);
         }
+        let fields = self.fields::<{ ROWS as usize + 8 }>(stats, "BattleStats", "")?;
+        held.extend([0, ROWS].map(|offset| Record::field(stats, &fields, offset, 8)));
         Ok(Some(CounterSource {
             logger,
             stats,
-            rows: field64(
-                &self.fields::<{ ROWS as usize + 8 }>(stats, "BattleStats", "")?,
-                ROWS,
-            ),
+            rows: field64(&fields, ROWS),
         }))
     }
 
@@ -1041,13 +1089,9 @@ impl<M: Memory> Reader<'_, M> {
         Ok(true)
     }
 
-    /// Only a forward clock change can return `Ok(false)`; under Wine a read of several
-    /// hundred reads spans the 30 Hz battle tick routinely. A rewind or a different
-    /// controller, state or side is a discontinuity even during optional placement.
-    fn same_tick(&self, battle: &Battle) -> io::Result<bool> {
-        Ok(self.checked_clock(battle)? == (battle.frame(), battle.time()))
-    }
-
+    /// A different controller, state or side, or a rewind, is a discontinuity even during
+    /// optional placement; a forward clock is not: under Wine a read of several hundred reads
+    /// spans the 30 Hz battle tick routinely.
     fn checked_clock(&self, battle: &Battle) -> io::Result<(u32, i64)> {
         let Identity {
             controller,
@@ -1072,6 +1116,11 @@ impl<M: Memory> Reader<'_, M> {
                 && self.ptr(mode, 0)? == battle.mode_class,
             "battle changed while reading",
         )?;
+        self.clock(battle)
+    }
+
+    /// The battle clock now, which may only have moved forward.
+    fn clock(&self, battle: &Battle) -> io::Result<(u32, i64)> {
         let tick = self.bytes::<12>(battle.statics, CLOCK)?;
         let frame = word32(&tick);
         let time = word64(&tick[4..]) as i64;
@@ -1254,8 +1303,8 @@ impl<M: Memory> Reader<'_, M> {
         // The units, and every deployment and tile read through them, hold still until all are
         // read.
         let mut held = vec![
-            Record::word(controller + UNIT_MANAGER, manager),
-            Record::word(manager + CHARACTERS, characters),
+            Record::u64(controller + UNIT_MANAGER, manager),
+            Record::u64(manager + CHARACTERS, characters),
             Record::field(characters, &header, UNIT_ITEMS, 8),
             Record::field(characters, &header, UNIT_COUNT, 4),
         ];
@@ -1290,7 +1339,7 @@ impl<M: Memory> Reader<'_, M> {
                 );
                 require(height <= 8, "invalid tile height")?;
                 place(key, data, height);
-                held.push(Record::word(tile + TILE_DATA, data));
+                held.push(Record::u64(tile + TILE_DATA, data));
                 Ok(())
             })
         })
@@ -1394,7 +1443,7 @@ impl<M: Memory> Reader<'_, M> {
             elemental: at(5)?,
             healing: at(4)?,
         };
-        held.push(Record::word(row + DAMAGE, types));
+        held.push(Record::u64(row + DAMAGE, types));
         list.hold(types, &[], held);
         Ok(damage)
     }
