@@ -144,7 +144,13 @@ struct Placement {
 struct CameraScope {
     root: u64,
     identity: Identity,
+    /// The rest of the verified battle: its type links, mode class, clock storage and state.
+    class: u64,
+    parent: u64,
+    singleton: u64,
+    mode_class: u64,
     statics: u64,
+    state: u32,
     side: u32,
     local: Local,
     round: u64,
@@ -184,25 +190,33 @@ impl CameraTarget {
             classes: &self.classes,
             session: None,
         };
-        let battle = reader
-            .battle(root)?
-            .ok_or_else(|| invalid("camera battle unavailable"))?;
         let (frame, time) = self
             .floor
             .lock()
             .unwrap()
             .ok_or_else(|| invalid("camera target revoked"))?;
+        // The clock before the pose: the final check rejects a rewind during this read too.
+        let tick = reader.bytes::<12>(scope.statics, CLOCK)?;
         require(
-            battle.identity == scope.identity
-                && battle.statics == scope.statics
-                && battle.side == scope.side
-                && battle.frame() >= frame
-                && battle.time() >= time,
+            word32(&tick) >= frame && word64(&tick[4..]) as i64 >= time,
             "camera battle changed",
         )?;
+        let battle = Battle {
+            root,
+            class: scope.class,
+            parent: scope.parent,
+            singleton: scope.singleton,
+            identity: scope.identity,
+            mode_class: scope.mode_class,
+            statics: scope.statics,
+            tick,
+            state: scope.state,
+            side: scope.side,
+        };
         // Between statistics polls, a switch of the viewed seat or of the garrison state must
-        // still hide the labels at once. Recheck even after a failed pose: the fixed fallback
-        // also requires the local view.
+        // still hide the labels at once. Check around the pose, even after a failed one: the
+        // fixed fallback also requires the local view. The battle's identity, side and clock
+        // are checked once, after the pose.
         let check_view = || require(reader.same_view(&scope.local)?, "camera view changed");
         check_view()?;
         let pose = reader.camera(image).ok();
@@ -536,7 +550,12 @@ impl Decoder {
                         let scope = CameraScope {
                             root: battle.root,
                             identity: battle.identity,
+                            class: battle.class,
+                            parent: battle.parent,
+                            singleton: battle.singleton,
+                            mode_class: battle.mode_class,
                             statics: battle.statics,
+                            state: battle.state,
                             side: battle.side,
                             local: *local,
                             round,
