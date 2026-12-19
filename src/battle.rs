@@ -57,6 +57,8 @@ const HEIGHT_TYPE: u64 = 24;
 const MAX_UNITS: u64 = 1024;
 const MAX_MAP_SIDE: u64 = 128;
 const MAX_LEVEL: usize = 160;
+/// Parents followed when checking that a class derives from another.
+const MAX_DERIVATION: usize = 8;
 /// `CameraController` TypeInfo, active Unity camera and cached render pose.
 const CAMERA_RVA: u64 = 0x8cffe50;
 const ACTIVE_CAMERA: u64 = 0x18;
@@ -1550,6 +1552,26 @@ impl<M: Memory> Reader<'_, M> {
         let fields = self.bytes::<N>(object, 0)?;
         self.class(word64(&fields), name, namespace)?;
         Ok(fields)
+    }
+
+    /// Whether `class` is the named class or derives from it, within `MAX_DERIVATION` parents.
+    /// Parents are type metadata links, read once.
+    fn derives(
+        &self,
+        mut class: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<bool> {
+        for _ in 0..=MAX_DERIVATION {
+            if self.class_matches(class, name, namespace)? {
+                return Ok(true);
+            }
+            class = self.link(class, CLASS_PARENT)?;
+            if class == 0 {
+                break;
+            }
+        }
+        Ok(false)
     }
 
     fn class(&self, class: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
@@ -3580,6 +3602,35 @@ mod tests {
                 assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidData));
             }
         }
+    }
+
+    #[test]
+    fn a_deployed_token_is_left_off_the_board_without_hiding_operators() {
+        const TOKEN: u64 = 0x63_000;
+        const TOKEN_CARD: u64 = 0x86_000;
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let expected = live(&mut decoder, &scene).board.unwrap().units;
+        assert_eq!(expected.len(), 1);
+        // A token derives from `Character`, and this seat's card deployed it.
+        scene.class(0x6b_000, "Token", "Torappu.Battle");
+        scene.u64(0x6b_000 + CLASS_PARENT, 0x65_000);
+        scene.u64(TOKEN, 0x6b_000);
+        scene.u32(TOKEN + UNIT_SIDE, 1);
+        scene.u64(TOKEN + UNIT_ID, 0x1b_000);
+        scene.u64(TOKEN + ROOT_TILE, 0x66_000);
+        scene.u32(TOKEN + 0x548, 42);
+        scene.u64(TOKEN_CARD, CARD + 0x20_000);
+        scene.u32(TOKEN_CARD + 0x30, SEAT);
+        scene.u32(TOKEN_CARD + 0x40, 1);
+        scene.u32(TOKEN_CARD + 0x44, 42);
+        scene.u64(TOKEN_CARD + 0x50, TOKEN);
+        scene.list(0x82_000, 0x83_000, 3);
+        scene.u64(0x83_000 + ARRAY_DATA + 32, 42);
+        scene.u64(0x83_000 + ARRAY_DATA + 40, TOKEN_CARD);
+        scene.u64(ITEMS + ARRAY_DATA + 24, TOKEN);
+        scene.u32(CHARS + UNIT_COUNT, 4);
+        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, expected);
     }
 
     #[test]

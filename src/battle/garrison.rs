@@ -400,7 +400,13 @@ impl<M: Memory> Reader<'_, M> {
             if unit == 0 || !slots.chunks_exact(8).any(|p| word64(p) == unit) {
                 continue;
             }
-            let unit_fields = self.fields::<UNIT_FIELDS>(unit, "Character", "Torappu.Battle")?;
+            require(pointer(unit), "invalid managed object")?;
+            let unit_fields = self.bytes::<UNIT_FIELDS>(unit, 0)?;
+            // Tokens derive from `Character` and share its fields.
+            require(
+                self.derives(word64(&unit_fields), "Character", "Torappu.Battle")?,
+                "unexpected managed type",
+            )?;
             let card = word32(row);
             if field32(&card_fields, CARD_UID) != card
                 || field32(&unit_fields, CHARACTER_CARD) != card
