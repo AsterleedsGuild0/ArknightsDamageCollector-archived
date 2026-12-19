@@ -471,9 +471,10 @@ impl Decoder {
             same_tick()
         };
         let table = source.filter(|s| s.rows != 0);
+        let mut keys = Vec::new();
         let operators = match table {
             Some(s) if !ended || previous.is_some_and(|last| last.source == Some(s)) => {
-                first.operators(s.rows)?
+                first.operators(s.rows, &mut keys)?
             }
             _ => BTreeMap::new(),
         };
@@ -526,7 +527,7 @@ impl Decoder {
         {
             let controller = battle.identity.controller;
             // An unavailable board can coincide with a view switch, which the recheck reports.
-            let placement = match first.board(&battle, local) {
+            let placement = match first.board(&battle, local, &keys) {
                 Ok(Some(mut placement)) if reader.check_map(controller, placement.map).is_ok() => {
                     if inline_camera && !placement.board.units.is_empty() {
                         placement.board.camera = first.camera(image).ok();
@@ -906,12 +907,19 @@ impl<M: Memory> Reader<'_, M> {
         }))
     }
 
-    fn operators(&self, rows: u64) -> io::Result<BTreeMap<String, OperatorDamage>> {
+    /// Also returns each key's string object: strings are immutable, and the rows keep them
+    /// alive, so a unit naming the same object names the same key.
+    fn operators(
+        &self,
+        rows: u64,
+        keys: &mut Vec<(u64, String)>,
+    ) -> io::Result<BTreeMap<String, OperatorDamage>> {
         let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
         let mut operators = BTreeMap::new();
         let mut text = [0; MAX_KEY * 2];
         for entry in entries.chunks_exact(ROW_SIZE) {
             if let Some(key) = self.operator_key(word64(entry), &mut text)? {
+                keys.push((word64(entry), key.to_owned()));
                 match operators.entry(key.to_owned()) {
                     Entry::Vacant(slot) => {
                         slot.insert(self.damage(word64(&entry[8..]))?);
@@ -995,7 +1003,12 @@ impl<M: Memory> Reader<'_, M> {
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
     /// and operators not standing on a tile of the map are left out; `None` before the level
     /// is named.
-    fn board(&self, battle: &Battle, local: &Local) -> io::Result<Option<Placement>> {
+    fn board(
+        &self,
+        battle: &Battle,
+        local: &Local,
+        keys: &[(u64, String)],
+    ) -> io::Result<Option<Placement>> {
         let controller = battle.identity.controller;
         let (map, level_id) = self.map_source(controller)?;
         if level_id == 0 {
@@ -1020,7 +1033,7 @@ impl<M: Memory> Reader<'_, M> {
         let mut tile_data = vec![0; (8 * tile_count) as usize];
         self.read(tiles, ARRAY_DATA, &mut tile_data)?;
         let mut units = Vec::new();
-        self.deployments(battle, local, |key, data, height| {
+        self.deployments(battle, local, keys, |key, data, height| {
             // The tile's place is the one grid cell holding its data's index.
             let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
             let mut places = cells
@@ -1128,6 +1141,7 @@ impl<M: Memory> Reader<'_, M> {
         &self,
         battle: &Battle,
         local: &Local,
+        keys: &[(u64, String)],
         mut place: impl FnMut(&str, u64, u32),
     ) -> io::Result<()> {
         let controller = battle.identity.controller;
@@ -1156,8 +1170,13 @@ impl<M: Memory> Reader<'_, M> {
         let slots = &array[ARRAY_DATA as usize..];
         let mut text = [0; MAX_KEY * 2];
         self.local_units(local, battle.side, slots, |fields| {
-            let Some(key) = self.operator_key(field64(fields, UNIT_ID), &mut text)? else {
-                return Ok(());
+            let id = field64(fields, UNIT_ID);
+            let key = match keys.iter().find(|(object, _)| *object == id) {
+                Some((_, key)) => key.as_str(),
+                None => match self.operator_key(id, &mut text)? {
+                    Some(key) => key,
+                    None => return Ok(()),
+                },
             };
             let tile = field64(fields, ROOT_TILE);
             if tile == 0 {
