@@ -1,8 +1,8 @@
 //! Garrison Protocol state and ownership, Windows PC 2.8.01. The controller's side is
 //! assigned from a map area, not from the local player's seat.
 use super::{
-    ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, ROOT_TILE, Reader, UNIT_ID, UNIT_SIDE,
-    field32, field64, invalid, pointer, require, stable, word32, word64,
+    ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, ROOT_TILE, Reader, Record, UNIT_ID,
+    UNIT_SIDE, field32, field64, invalid, pointer, require, stable, word32, word64,
 };
 use crate::protocol::Phase;
 use std::io;
@@ -39,6 +39,17 @@ const CHARACTER_CARD: u64 = 0x548;
 /// `ChessInst` and `Character` up to their last field read here, each taken in one read.
 const CHESS_FIELDS: usize = CHARACTER as usize + 8;
 pub(super) const UNIT_FIELDS: usize = CHARACTER_CARD as usize + 4;
+/// The fields (offset, length) that bind a card to its seat, side and character, and a
+/// character to its side, key, tile and card. Other character fields animate.
+const CARD_BINDING: [(u64, usize); 4] =
+    [(0, 8), (PLAYER_INDEX, 4), (CHESS_SIDE, 8), (CHARACTER, 8)];
+const UNIT_BINDING: [(u64, usize); 5] = [
+    (0, 8),
+    (UNIT_SIDE, 4),
+    (UNIT_ID, 8),
+    (ROOT_TILE, 8),
+    (CHARACTER_CARD, 4),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -325,36 +336,21 @@ impl<M: Memory> Reader<'_, M> {
 
     /// A stale card can still point at a character. Require the live slot, owning seat,
     /// card key and both directions of the card/character association to agree.
-    /// `place` receives the character's fields, which stay unchanged until it returns.
+    /// `place` receives the character's fields. The card rows and each placed card's and
+    /// character's binding join `held`, which `place` may extend.
     pub(super) fn local_units(
         &self,
         local: &Local,
         side: u32,
         slots: &[u8],
-        mut place: impl FnMut(&[u8; UNIT_FIELDS]) -> io::Result<()>,
+        held: &mut Vec<Record>,
+        mut place: impl FnMut(&[u8; UNIT_FIELDS], &mut Vec<Record>) -> io::Result<()>,
     ) -> io::Result<()> {
         let center = local.id.center;
         let indexer = self.child(center, INDEXER, "AutoChessDataIndexer", DATA)?;
         let cards = self.ptr(indexer, CARDS)?;
         let (list, rows) = self.pair_list(cards, MAX_UNITS as usize, 16)?;
-        // The fields that bind a card to its seat, side and character.
-        let card_binding = |chess: &[u8; CHESS_FIELDS]| {
-            (
-                word64(chess),
-                field32(chess, PLAYER_INDEX),
-                field64(chess, CHESS_SIDE),
-                field64(chess, CHARACTER),
-            )
-        };
-        let unit_binding = |unit: &[u8; UNIT_FIELDS]| {
-            (
-                word64(unit),
-                field32(unit, UNIT_SIDE),
-                field64(unit, UNIT_ID),
-                field64(unit, ROOT_TILE),
-                field32(unit, CHARACTER_CARD),
-            )
-        };
+        list.hold(cards, &rows, held);
         for row in rows.chunks_exact(16) {
             let chess = word64(&row[8..]);
             let card_fields = self.fields::<CHESS_FIELDS>(chess, "ChessInst", AUTO)?;
@@ -374,15 +370,14 @@ impl<M: Memory> Reader<'_, M> {
             {
                 continue;
             }
-            place(&unit_fields)?;
-            stable(
-                card_binding(&self.bytes(chess, 0)?) == card_binding(&card_fields)
-                    && unit_binding(&self.bytes(unit, 0)?) == unit_binding(&unit_fields),
-                "deployment changed",
-            )?;
+            place(&unit_fields, held)?;
+            held.extend(
+                CARD_BINDING.map(|(offset, len)| Record::field(chess, &card_fields, offset, len)),
+            );
+            held.extend(
+                UNIT_BINDING.map(|(offset, len)| Record::field(unit, &unit_fields, offset, len)),
+            );
         }
-        stable(self.same_rows(&list, &rows)?, "deployment changed")?;
-        self.same_list(cards, &list)?;
         require(
             self.ptr(center, INDEXER)? == indexer && self.ptr(indexer, CARDS)? == cards,
             "card index changed",

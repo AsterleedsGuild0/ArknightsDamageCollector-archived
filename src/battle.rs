@@ -663,6 +663,24 @@ struct List {
     items: u64,
 }
 
+impl List {
+    /// The head and live rows of the list at `object`, to be compared again with other held
+    /// reads: the head names the same backing array, whose length cannot change, and every
+    /// modification through the list bumps the version it holds.
+    fn hold(&self, object: u64, rows: &[u8], held: &mut Vec<Record>) {
+        held.push(Record {
+            address: object + LIST_HEAD,
+            bytes: self.head.to_vec(),
+        });
+        if !rows.is_empty() {
+            held.push(Record {
+                address: self.items + ARRAY_DATA,
+                bytes: rows.to_vec(),
+            });
+        }
+    }
+}
+
 const LIST: (&str, &str) = ("List`1", "System.Collections.Generic");
 const PAIR_LIST: (&str, &str) = ("ListDict`2", "Torappu");
 const PAIRS: (&str, &str) = ("KeyValuePair`2[]", "System.Collections.Generic");
@@ -677,6 +695,23 @@ struct Reader<'a, M> {
 struct Record {
     address: u64,
     bytes: Vec<u8>,
+}
+
+impl Record {
+    fn word(address: u64, value: u64) -> Self {
+        Self {
+            address,
+            bytes: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// `len` bytes at `offset` of `fields`, which were read from `object`.
+    fn field(object: u64, fields: &[u8], offset: u64, len: usize) -> Self {
+        Self {
+            address: object + offset,
+            bytes: fields[offset as usize..][..len].to_vec(),
+        }
+    }
 }
 
 /// Reads close together taken again at once, possibly of different objects.
@@ -909,42 +944,49 @@ impl<M: Memory> Reader<'_, M> {
         keys: &mut Vec<(u64, String)>,
     ) -> io::Result<BTreeMap<String, OperatorDamage>> {
         let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
-        // Every list head and row read below must hold still until all of them are read.
-        let mut held = vec![Record {
-            address: rows + LIST_HEAD,
-            bytes: list.head.to_vec(),
-        }];
-        if !entries.is_empty() {
-            held.push(Record {
-                address: list.items + ARRAY_DATA,
-                bytes: entries.clone(),
-            });
-        }
-        let mut operators = BTreeMap::new();
-        let mut text = [0; MAX_KEY * 2];
-        for entry in entries.chunks_exact(ROW_SIZE) {
-            if let Some(key) = self.operator_key(word64(entry), &mut text)? {
-                keys.push((word64(entry), key.to_owned()));
-                match operators.entry(key.to_owned()) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(self.damage(word64(&entry[8..]), &mut held)?);
+        let mut held = Vec::new();
+        list.hold(rows, &entries, &mut held);
+        self.holding(&mut held, "operator rows changed while reading", |held| {
+            let mut operators = BTreeMap::new();
+            let mut text = [0; MAX_KEY * 2];
+            for entry in entries.chunks_exact(ROW_SIZE) {
+                if let Some(key) = self.operator_key(word64(entry), &mut text)? {
+                    keys.push((word64(entry), key.to_owned()));
+                    match operators.entry(key.to_owned()) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(self.damage(word64(&entry[8..]), held)?);
+                        }
+                        Entry::Occupied(_) => return Err(invalid("duplicate operator key")),
                     }
-                    Entry::Occupied(_) => return Err(invalid("duplicate operator key")),
                 }
             }
-        }
-        stable(self.still(&held)?, "operator rows changed while reading")?;
-        Ok(operators)
+            Ok(operators)
+        })
     }
 
-    /// Whether fields a derivation relied on still hold, compared together once it is done:
-    /// reads within 4 KiB of each other take one read. Always reads memory, even in a session.
-    fn still(&self, held: &[Record]) -> io::Result<bool> {
-        Reader {
+    /// Runs a derivation that defers its stability checks into `held`, then compares every held
+    /// read again at once: reads within 4 KiB of each other take one read, always from memory.
+    /// A derivation error after a held read changed is a torn read, which the change explains.
+    fn holding<T>(
+        &self,
+        held: &mut Vec<Record>,
+        reason: &'static str,
+        derive: impl FnOnce(&mut Vec<Record>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = derive(held);
+        let raw = Reader {
             session: None,
             ..*self
-        }
-        .unchanged(&Trace(spans(held.iter())))
+        };
+        let trace = Trace(spans(held.iter()));
+        let still = match &result {
+            Err(error) if torn(error) => return result,
+            // The derivation's own error stands if the comparison cannot be made.
+            Err(_) => raw.unchanged(&trace).unwrap_or(true),
+            Ok(_) => raw.unchanged(&trace)?,
+        };
+        stable(still, reason)?;
+        result
     }
 
     /// Whether every recorded read still returns its bytes.
@@ -1192,44 +1234,49 @@ impl<M: Memory> Reader<'_, M> {
         self.class(word64(array), "Unit[]", "Torappu.Battle")?;
         require(count <= field64(array, ARRAY_LENGTH), "invalid unit count")?;
         let slots = &array[ARRAY_DATA as usize..];
+        // The units, and every deployment and tile read through them, hold still until all are
+        // read.
+        let mut held = vec![
+            Record::word(controller + UNIT_MANAGER, manager),
+            Record::word(manager + CHARACTERS, characters),
+            Record::field(characters, &header, UNIT_ITEMS, 8),
+            Record::field(characters, &header, UNIT_COUNT, 4),
+        ];
+        if !slots.is_empty() {
+            held.push(Record {
+                address: items + ARRAY_DATA,
+                bytes: slots.to_vec(),
+            });
+        }
         let mut text = [0; MAX_KEY * 2];
-        self.local_units(local, battle.side, slots, |fields| {
-            let id = field64(fields, UNIT_ID);
-            let key = match keys.iter().find(|(object, _)| *object == id) {
-                Some((_, key)) => key.as_str(),
-                None => match self.operator_key(id, &mut text)? {
-                    Some(key) => key,
-                    None => return Ok(()),
-                },
-            };
-            let tile = field64(fields, ROOT_TILE);
-            if tile == 0 {
-                return Ok(());
-            }
-            let data = field64(
-                &self.fields::<{ TILE_DATA as usize + 8 }>(tile, "Tile", "Torappu.Battle")?,
-                TILE_DATA,
-            );
-            let height = field32(
-                &self.fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
-                HEIGHT_TYPE,
-            );
-            require(height <= 8, "invalid tile height")?;
-            place(key, data, height);
-            stable(self.ptr(tile, TILE_DATA)? == data, "unit placement changed")
-        })?;
-        let mut again = [0; 8 * MAX_UNITS as usize];
-        let again = &mut again[..slots.len()];
-        self.read(items, ARRAY_DATA, again)?;
-        let header = self.bytes::<{ UNIT_COUNT as usize + 4 }>(characters, 0)?;
-        stable(
-            again == slots
-                && self.ptr(controller, UNIT_MANAGER)? == manager
-                && self.ptr(manager, CHARACTERS)? == characters
-                && field64(&header, UNIT_ITEMS) == items
-                && u64::from(field32(&header, UNIT_COUNT)) == count,
-            "units changed while reading",
-        )
+        self.holding(&mut held, "units changed while reading", |held| {
+            self.local_units(local, battle.side, slots, held, |fields, held| {
+                let id = field64(fields, UNIT_ID);
+                let key = match keys.iter().find(|(object, _)| *object == id) {
+                    Some((_, key)) => key.as_str(),
+                    None => match self.operator_key(id, &mut text)? {
+                        Some(key) => key,
+                        None => return Ok(()),
+                    },
+                };
+                let tile = field64(fields, ROOT_TILE);
+                if tile == 0 {
+                    return Ok(());
+                }
+                let data = field64(
+                    &self.fields::<{ TILE_DATA as usize + 8 }>(tile, "Tile", "Torappu.Battle")?,
+                    TILE_DATA,
+                );
+                let height = field32(
+                    &self.fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
+                    HEIGHT_TYPE,
+                );
+                require(height <= 8, "invalid tile height")?;
+                place(key, data, height);
+                held.push(Record::word(tile + TILE_DATA, data));
+                Ok(())
+            })
+        })
     }
 
     fn camera(&self, image: Image) -> io::Result<CameraPose> {
@@ -1330,14 +1377,8 @@ impl<M: Memory> Reader<'_, M> {
             elemental: at(5)?,
             healing: at(4)?,
         };
-        held.push(Record {
-            address: row + DAMAGE,
-            bytes: types.to_le_bytes().to_vec(),
-        });
-        held.push(Record {
-            address: types + LIST_HEAD,
-            bytes: list.head.to_vec(),
-        });
+        held.push(Record::word(row + DAMAGE, types));
+        list.hold(types, &[], held);
         Ok(damage)
     }
 
@@ -1386,15 +1427,6 @@ impl<M: Memory> Reader<'_, M> {
             self.bytes::<16>(object, LIST_HEAD)? == list.head,
             "list changed while reading",
         )
-    }
-
-    fn same_rows(&self, list: &List, rows: &[u8]) -> io::Result<bool> {
-        if rows.is_empty() {
-            return Ok(true);
-        }
-        let mut again = vec![0; rows.len()];
-        self.read(list.items, ARRAY_DATA, &mut again)?;
-        Ok(again == rows)
     }
 
     fn object(&self, object: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
@@ -3397,6 +3429,51 @@ mod tests {
             decoder.sample(&scene, IMAGE),
             Ok(Snapshot::State(Phase::Preparing))
         ));
+    }
+
+    #[test]
+    fn a_row_failing_after_an_earlier_counter_list_changed_is_a_torn_read() {
+        /// Once the first operator's counters are read, the next row's key is no longer a
+        /// string; with `rebuilt`, the first operator's damage list also changes version.
+        struct Rebuilding<'a> {
+            scene: &'a Scene,
+            rebuilt: bool,
+            seen: Cell<bool>,
+        }
+        impl Memory for Rebuilding<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if covers(address, bytes, VALUES) {
+                    self.seen.set(true);
+                }
+                if self.seen.get() {
+                    patch(address, bytes, 0x1b_000, &[0; 8]);
+                    if self.rebuilt {
+                        patch(address, bytes, 0x1d_000 + LIST_HEAD + 12, &[61]);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let scene = Scene::new();
+        for (rebuilt, torn) in [(true, true), (false, false)] {
+            let mut decoder = Decoder::default();
+            let result = decoder.sample_stats(
+                &Rebuilding {
+                    scene: &scene,
+                    rebuilt,
+                    seen: Cell::new(false),
+                },
+                IMAGE,
+            );
+            if torn {
+                assert!(matches!(result, Ok(Snapshot::Skipped)));
+            } else {
+                // Unchanged counters leave the key malformed.
+                assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidData));
+            }
+        }
     }
 
     #[test]
