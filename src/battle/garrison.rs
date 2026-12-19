@@ -179,13 +179,12 @@ impl<M: Memory> Reader<'_, M> {
     /// The logger filters by side, then aggregates by operator key. If two seats share
     /// that side the rows cannot be attributed, even when the view is local.
     fn owns_side(&self, players: u64, seat: u32, kind: Kind, side: u32) -> io::Result<bool> {
-        let list = self.pair_list(players, 16)?;
+        let (list, pairs) = self.pair_list(players, 16, 8)?;
         let mut local = None;
         let mut shared = false;
-        for i in 0..list.count as u64 {
-            let pair = self.bytes::<8>(list.items, ARRAY_DATA + 8 * i)?;
+        for pair in pairs.chunks_exact(8) {
             let assigned = kind.side(word32(&pair[4..]));
-            if word32(&pair) == seat {
+            if word32(pair) == seat {
                 require(local.is_none(), "duplicate local seat")?;
                 require(assigned.is_some(), "invalid battle area")?;
                 local = assigned;
@@ -288,7 +287,7 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(unassigned());
         }
         let areas = self.child(manager, MAP_AREAS, "AutoChessMapAreaManager", AUTO)?;
-        let players = self.child(areas, PLAYER_AREAS, "ListDict`2", "Torappu")?;
+        let players = self.ptr(areas, PLAYER_AREAS)?;
         if !self.owns_side(players, seat, kind, battle.side)? {
             return Ok(unassigned());
         }
@@ -331,12 +330,8 @@ impl<M: Memory> Reader<'_, M> {
     ) -> io::Result<()> {
         let center = local.id.center;
         let indexer = self.child(center, INDEXER, "AutoChessDataIndexer", DATA)?;
-        let cards = self.child(indexer, CARDS, "ListDict`2", "Torappu")?;
-        let list = self.pair_list(cards, MAX_UNITS as usize)?;
-        let mut rows = vec![0; 16 * list.count];
-        if !rows.is_empty() {
-            self.read(list.items, ARRAY_DATA, &mut rows)?;
-        }
+        let cards = self.ptr(indexer, CARDS)?;
+        let (list, rows) = self.pair_list(cards, MAX_UNITS as usize, 16)?;
         // The fields that bind a card to its seat, side and character.
         let card_binding = |chess: &[u8; CHESS_FIELDS]| {
             (
@@ -381,11 +376,7 @@ impl<M: Memory> Reader<'_, M> {
                 "deployment changed",
             )?;
         }
-        if !rows.is_empty() {
-            let mut again = vec![0; rows.len()];
-            self.read(list.items, ARRAY_DATA, &mut again)?;
-            stable(again == rows, "deployment changed")?;
-        }
+        stable(self.same_rows(&list, &rows)?, "deployment changed")?;
         self.same_list(cards, &list)?;
         require(
             self.ptr(center, INDEXER)? == indexer && self.ptr(indexer, CARDS)? == cards,

@@ -627,9 +627,11 @@ impl Battle {
 struct List {
     head: [u8; 16],
     items: u64,
-    count: usize,
-    capacity: u64,
 }
+
+const LIST: (&str, &str) = ("List`1", "System.Collections.Generic");
+const PAIR_LIST: (&str, &str) = ("ListDict`2", "Torappu");
+const PAIRS: (&str, &str) = ("KeyValuePair`2[]", "System.Collections.Generic");
 
 struct Reader<'a, M> {
     memory: &'a M,
@@ -795,13 +797,7 @@ impl<M: Memory> Reader<'_, M> {
     }
 
     fn operators(&self, rows: u64) -> io::Result<BTreeMap<String, OperatorDamage>> {
-        self.object(rows, "ListDict`2", "Torappu")?;
-        let list = self.pair_list(rows, MAX_ROWS)?;
-        let mut entries = [0; MAX_ROWS * ROW_SIZE];
-        let entries = &mut entries[..list.count * ROW_SIZE];
-        if !entries.is_empty() {
-            self.read(list.items, ARRAY_DATA, entries)?;
-        }
+        let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
         let mut operators = BTreeMap::new();
         let mut text = [0; MAX_KEY * 2];
         for entry in entries.chunks_exact(ROW_SIZE) {
@@ -814,12 +810,10 @@ impl<M: Memory> Reader<'_, M> {
                 }
             }
         }
-        if !entries.is_empty() {
-            let mut current = [0; MAX_ROWS * ROW_SIZE];
-            let current = &mut current[..entries.len()];
-            self.read(list.items, ARRAY_DATA, current)?;
-            stable(current == entries, "operator rows changed while reading")?;
-        }
+        stable(
+            self.same_rows(&list, &entries)?,
+            "operator rows changed while reading",
+        )?;
         self.same_list(rows, &list)?;
         Ok(operators)
     }
@@ -1165,12 +1159,12 @@ impl<M: Memory> Reader<'_, M> {
     }
 
     fn damage(&self, row: u64) -> io::Result<OperatorDamage> {
-        self.object(row, "CharAdvancedStats", "")?;
-        let types = self.ptr(row, DAMAGE)?;
-        self.object(types, "List`1", "System.Collections.Generic")?;
-        let list = self.list(types, 6)?;
-        require(list.count == 6, "invalid damage counter count")?;
-        let values = self.bytes::<24>(list.items, ARRAY_DATA)?;
+        let types = field64(
+            &self.fields::<{ DAMAGE as usize + 8 }>(row, "CharAdvancedStats", "")?,
+            DAMAGE,
+        );
+        let (list, values) = self.list(types, LIST, 6, 4, None)?;
+        require(values.len() == 24, "invalid damage counter count")?;
         let at = |slot: usize| {
             let value = f32::from_bits(word32(&values[4 * slot..]));
             require((0.0..=1e15).contains(&value), "invalid damage counter")?;
@@ -1192,43 +1186,60 @@ impl<M: Memory> Reader<'_, M> {
         Ok(damage)
     }
 
-    fn pair_list(&self, object: u64, max: usize) -> io::Result<List> {
-        let list = self.list(object, max)?;
-        if list.items != 0 {
-            self.object(list.items, "KeyValuePair`2[]", "System.Collections.Generic")?;
-        }
-        Ok(list)
+    /// A `Torappu.ListDict` and its rows of `size` bytes.
+    fn pair_list(&self, object: u64, max: usize, size: usize) -> io::Result<(List, Vec<u8>)> {
+        self.list(object, PAIR_LIST, max, size, Some(PAIRS))
     }
 
-    fn list(&self, object: u64, max: usize) -> io::Result<List> {
-        let head = self.bytes::<16>(object, LIST_HEAD)?;
+    /// A list object's class and head in one read, then its backing array's class, length and
+    /// live rows of `size` bytes in another.
+    fn list(
+        &self,
+        object: u64,
+        (name, namespace): (&'static str, &'static str),
+        max: usize,
+        size: usize,
+        array: Option<(&'static str, &'static str)>,
+    ) -> io::Result<(List, Vec<u8>)> {
+        let fields = self.fields::<{ LIST_HEAD as usize + 16 }>(object, name, namespace)?;
+        let head: [u8; 16] = fields[LIST_HEAD as usize..].try_into().unwrap();
         let items = word64(&head);
         let count = word32(&head[8..]) as usize;
         require(count <= max, "invalid list count")?;
-        let capacity = if items == 0 && count == 0 {
-            0
-        } else {
-            require(pointer(items), "invalid list backing array")?;
-            self.ptr(items, ARRAY_LENGTH)?
-        };
+        let list = List { head, items };
+        if items == 0 && count == 0 {
+            return Ok((list, Vec::new()));
+        }
+        require(pointer(items), "invalid list backing array")?;
+        let mut rows = vec![0; ARRAY_DATA as usize + size * count];
+        self.read(items, 0, &mut rows)?;
+        if let Some((name, namespace)) = array {
+            self.class(word64(&rows), name, namespace)?;
+        }
         require(
-            (count as u64..=65_536).contains(&capacity),
+            (count as u64..=65_536).contains(&field64(&rows, ARRAY_LENGTH)),
             "invalid list backing capacity",
         )?;
-        Ok(List {
-            head,
-            items,
-            count,
-            capacity,
-        })
+        rows.drain(..ARRAY_DATA as usize);
+        Ok((list, rows))
     }
 
+    /// The head names the same backing array, whose length cannot change, and every
+    /// modification through the list bumps the version it holds.
     fn same_list(&self, object: u64, list: &List) -> io::Result<()> {
         stable(
-            self.bytes::<16>(object, LIST_HEAD)? == list.head
-                && (list.items == 0 || self.ptr(list.items, ARRAY_LENGTH)? == list.capacity),
+            self.bytes::<16>(object, LIST_HEAD)? == list.head,
             "list changed while reading",
         )
+    }
+
+    fn same_rows(&self, list: &List, rows: &[u8]) -> io::Result<bool> {
+        if rows.is_empty() {
+            return Ok(true);
+        }
+        let mut again = vec![0; rows.len()];
+        self.read(list.items, ARRAY_DATA, &mut again)?;
+        Ok(again == rows)
     }
 
     fn object(&self, object: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
@@ -1727,6 +1738,8 @@ mod tests {
             self.u32(object + LIST_HEAD + 8, count);
             self.u32(object + LIST_HEAD + 12, 0);
             self.u64(items + ARRAY_LENGTH, u64::from(count));
+            // The backing array is an allocation with a header, whatever its element class.
+            self.objects.insert(items);
         }
 
         fn clock(&mut self, frame: u32, time: i64) {
