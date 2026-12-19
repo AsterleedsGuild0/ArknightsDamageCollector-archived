@@ -63,6 +63,8 @@ const MAX_LEVEL: usize = 160;
 const CAMERA_RVA: u64 = 0x8cffe50;
 const ACTIVE_CAMERA: u64 = 0x18;
 const CAMERA_POSE: u64 = 0xd8;
+/// `BattleController` up to `STATE`, the last field read with its identity.
+const CONTROLLER_FIELDS: usize = STATE as usize + 4;
 
 pub(crate) trait Memory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()>;
@@ -700,7 +702,7 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(None);
         }
         self.class(class, "BattleController", "Torappu.Battle")?;
-        let parent = self.ptr(class, CLASS_PARENT)?;
+        let (parent, statics) = self.class_links(class)?;
         self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
         let singleton = self.ptr(parent, STATIC_FIELDS)?;
         if singleton == 0 {
@@ -712,11 +714,12 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(None);
         }
         require(pointer(controller), "invalid controller")?;
+        let fields = self.bytes::<CONTROLLER_FIELDS>(controller, 0)?;
         require(
-            self.ptr(controller, 0)? == class,
+            word64(&fields) == class,
             "controller class differs from root",
         )?;
-        let mode = self.ptr(controller, GAME_MODE)?;
+        let mode = field64(&fields, GAME_MODE);
         if mode == 0 {
             return Ok(None);
         }
@@ -725,14 +728,13 @@ impl<M: Memory> Reader<'_, M> {
         if !self.class_matches(mode_class, "AutoChessGameMode", "")? {
             return Ok(None);
         }
-        let native = self.ptr(controller, NATIVE)?;
+        let native = field64(&fields, NATIVE);
         if native == 0 {
             return Ok(None);
         }
         require(pointer(native), "invalid native controller")?;
-        let level = self.ptr(controller, LEVEL)?;
+        let level = field64(&fields, LEVEL);
         require(level == 0 || pointer(level), "invalid level pointer")?;
-        let statics = self.ptr(class, STATIC_FIELDS)?;
         require(pointer(statics), "invalid battle clock storage")?;
         let battle = Battle {
             root,
@@ -748,8 +750,8 @@ impl<M: Memory> Reader<'_, M> {
             mode_class,
             statics,
             tick: self.bytes(statics, CLOCK)?,
-            state: word32(&self.bytes::<4>(controller, STATE)?),
-            side: word32(&self.bytes::<4>(controller, PLAYER_SIDE)?),
+            state: field32(&fields, STATE),
+            side: field32(&fields, PLAYER_SIDE),
         };
         require(
             battle.state <= 3
@@ -758,6 +760,16 @@ impl<M: Memory> Reader<'_, M> {
             "invalid battle clock, state or side",
         )?;
         Ok(Some(battle))
+    }
+
+    /// A class's parent and static field storage in one read.
+    fn class_links(&self, class: u64) -> io::Result<(u64, u64)> {
+        let links =
+            self.bytes::<{ (STATIC_FIELDS - CLASS_PARENT) as usize + 8 }>(class, CLASS_PARENT)?;
+        Ok((
+            word64(&links),
+            field64(&links, STATIC_FIELDS - CLASS_PARENT),
+        ))
     }
 
     fn counter_source(&self, controller: u64) -> io::Result<Option<CounterSource>> {
@@ -849,19 +861,21 @@ impl<M: Memory> Reader<'_, M> {
             level,
             mode,
         } = battle.identity;
+        let same_controller = |fields: &[u8; CONTROLLER_FIELDS]| {
+            word64(fields) == battle.class
+                && field64(fields, GAME_MODE) == mode
+                && field64(fields, NATIVE) == native
+                && field64(fields, LEVEL) == level
+                && field32(fields, STATE) == battle.state
+                && field32(fields, PLAYER_SIDE) == battle.side
+        };
         require(
             self.ptr(battle.root, 0)? == battle.class
-                && self.ptr(battle.class, CLASS_PARENT)? == battle.parent
+                && self.class_links(battle.class)? == (battle.parent, battle.statics)
                 && self.ptr(battle.parent, STATIC_FIELDS)? == battle.singleton
                 && self.ptr(battle.singleton, 0)? == controller
-                && self.ptr(controller, 0)? == battle.class
-                && self.ptr(controller, GAME_MODE)? == mode
-                && self.ptr(mode, 0)? == battle.mode_class
-                && self.ptr(controller, NATIVE)? == native
-                && self.ptr(controller, LEVEL)? == level
-                && self.ptr(battle.class, STATIC_FIELDS)? == battle.statics
-                && word32(&self.bytes::<4>(controller, STATE)?) == battle.state
-                && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side,
+                && same_controller(&self.bytes(controller, 0)?)
+                && self.ptr(mode, 0)? == battle.mode_class,
             "battle changed while reading",
         )?;
         let tick = self.bytes::<12>(battle.statics, CLOCK)?;
@@ -1079,29 +1093,39 @@ impl<M: Memory> Reader<'_, M> {
         let statics = self.ptr(parent, STATIC_FIELDS)?;
         require(pointer(statics), "invalid camera singleton storage")?;
         let controller = self.ptr(statics, 0)?;
+        require(pointer(controller), "camera controller differs from root")?;
+        // The controller's class, active camera and cached pose in one read.
+        let fields = self.bytes::<{ CAMERA_POSE as usize + 32 }>(controller, 0)?;
         require(
-            pointer(controller) && self.ptr(controller, 0)? == class,
+            word64(&fields) == class,
             "camera controller differs from root",
         )?;
-        let camera = self.ptr(controller, ACTIVE_CAMERA)?;
-        require(pointer(camera), "invalid active camera")?;
-        let camera_class = self.ptr(camera, 0)?;
-        self.class(camera_class, "Camera", "UnityEngine")?;
-        let native = self.ptr(camera, NATIVE)?;
-        require(pointer(native), "invalid native camera")?;
-        let bytes = self.bytes::<32>(controller, CAMERA_POSE)?;
+        let camera = field64(&fields, ACTIVE_CAMERA);
+        let camera_fields =
+            self.fields::<{ NATIVE as usize + 8 }>(camera, "Camera", "UnityEngine")?;
         require(
-            self.bytes::<32>(controller, CAMERA_POSE)? == bytes
-                && self.ptr(camera, NATIVE)? == native
-                && self.ptr(camera, 0)? == camera_class
-                && self.ptr(controller, ACTIVE_CAMERA)? == camera
-                && self.ptr(controller, 0)? == class
+            pointer(field64(&camera_fields, NATIVE)),
+            "invalid native camera",
+        )?;
+        // Other controller fields animate; only these must hold still.
+        let held = |fields: &[u8; CAMERA_POSE as usize + 32]| {
+            (
+                word64(fields),
+                field64(fields, ACTIVE_CAMERA),
+                <[u8; 32]>::try_from(&fields[CAMERA_POSE as usize..]).unwrap(),
+            )
+        };
+        let native = |fields: &[u8; NATIVE as usize + 8]| (word64(fields), field64(fields, NATIVE));
+        require(
+            held(&self.bytes(controller, 0)?) == held(&fields)
+                && native(&self.bytes(camera, 0)?) == native(&camera_fields)
                 && self.ptr(statics, 0)? == controller
                 && self.ptr(parent, STATIC_FIELDS)? == statics
                 && self.ptr(class, CLASS_PARENT)? == parent
                 && self.ptr(image.base, CAMERA_RVA)? == class,
             "camera changed while reading",
         )?;
+        let bytes = &fields[CAMERA_POSE as usize..];
         let at = |slot| f32::from_bits(word32(&bytes[slot * 4..]));
         let pose = CameraPose {
             position: std::array::from_fn(at),
