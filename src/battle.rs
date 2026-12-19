@@ -63,8 +63,9 @@ const MAX_LEVEL: usize = 160;
 const CAMERA_RVA: u64 = 0x8cffe50;
 const ACTIVE_CAMERA: u64 = 0x18;
 const CAMERA_POSE: u64 = 0xd8;
-/// `BattleController` up to `STATE`, the last field read with its identity.
-const CONTROLLER_FIELDS: usize = STATE as usize + 4;
+/// `BattleController` up to `LEVEL_ID`: its identity and the references its derivations
+/// follow, in one read.
+const CONTROLLER_FIELDS: usize = LEVEL_ID as usize + 8;
 
 pub(crate) trait Memory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()>;
@@ -401,7 +402,7 @@ impl Decoder {
             classes: &self.classes,
             session: None,
         };
-        let Some(battle) = first.battle(image.battle_root()?)? else {
+        let Some((battle, refs)) = first.battle(image.battle_root()?)? else {
             self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
@@ -457,14 +458,16 @@ impl Decoder {
 
         // A vanished side at END is evidence for carry-forward only. Do not follow
         // a logger which may already be filtering for a different player.
+        let controller = battle.identity.controller;
         let source = match view {
-            View::Local(_) => first.counter_source(battle.identity.controller)?,
+            View::Local(_) => first.counter_source(controller, refs.logger)?,
             _ => None,
         };
         let recheck = || {
             if matches!(view, View::Local(_)) {
+                let logger = reader.ptr(controller, LOGGER)?;
                 require(
-                    reader.counter_source(battle.identity.controller)? == source,
+                    reader.counter_source(controller, logger)? == source,
                     "counter source changed",
                 )?;
             }
@@ -525,9 +528,8 @@ impl Decoder {
             && !ended
             && !operators.is_empty()
         {
-            let controller = battle.identity.controller;
             // An unavailable board can coincide with a view switch, which the recheck reports.
-            let placement = match first.board(&battle, local, &keys) {
+            let placement = match first.board(&battle, &refs, local, &keys) {
                 Ok(Some(mut placement)) if reader.check_map(controller, placement.map).is_ok() => {
                     if inline_camera && !placement.board.units.is_empty() {
                         placement.board.camera = first.camera(image).ok();
@@ -633,6 +635,14 @@ impl Decoder {
             Snapshot::Live(frame)
         })
     }
+}
+
+/// The controller's references, read with its identity. Rechecks read them again.
+struct ControllerRefs {
+    logger: u64,
+    map: u64,
+    units: u64,
+    level_id: u64,
 }
 
 struct Battle {
@@ -819,7 +829,7 @@ impl Session {
 }
 
 impl<M: Memory> Reader<'_, M> {
-    fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
+    fn battle(&self, root: u64) -> io::Result<Option<(Battle, ControllerRefs)>> {
         let class = self.link(root, 0)?;
         if class == LAZY_ROOT {
             return Ok(None);
@@ -883,7 +893,13 @@ impl<M: Memory> Reader<'_, M> {
                 && (0..MAX_SECONDS * SECOND).contains(&battle.time()),
             "invalid battle clock, state or side",
         )?;
-        Ok(Some(battle))
+        let refs = ControllerRefs {
+            logger: field64(&fields, LOGGER),
+            map: field64(&fields, MAP_DATA),
+            units: field64(&fields, UNIT_MANAGER),
+            level_id: field64(&fields, LEVEL_ID),
+        };
+        Ok(Some((battle, refs)))
     }
 
     /// A class's parent and static field storage.
@@ -911,8 +927,8 @@ impl<M: Memory> Reader<'_, M> {
         Ok(value)
     }
 
-    fn counter_source(&self, controller: u64) -> io::Result<Option<CounterSource>> {
-        let logger = self.ptr(controller, LOGGER)?;
+    /// `logger` is the controller's logger reference.
+    fn counter_source(&self, controller: u64, logger: u64) -> io::Result<Option<CounterSource>> {
         if logger == 0 {
             return Ok(None);
         }
@@ -1072,11 +1088,11 @@ impl<M: Memory> Reader<'_, M> {
     fn board(
         &self,
         battle: &Battle,
+        refs: &ControllerRefs,
         local: &Local,
         keys: &[(u64, String)],
     ) -> io::Result<Option<Placement>> {
-        let controller = battle.identity.controller;
-        let (map, level_id) = self.map_source(controller)?;
+        let (map, level_id) = (refs.map, refs.level_id);
         if level_id == 0 {
             return Ok(None);
         }
@@ -1099,7 +1115,7 @@ impl<M: Memory> Reader<'_, M> {
         let mut tile_data = vec![0; (8 * tile_count) as usize];
         self.read(tiles, ARRAY_DATA, &mut tile_data)?;
         let mut units = Vec::new();
-        self.deployments(battle, local, keys, |key, data, height| {
+        self.deployments(battle, refs.units, local, keys, |key, data, height| {
             // The tile's place is the one grid cell holding its data's index.
             let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
             let mut places = cells
@@ -1203,15 +1219,16 @@ impl<M: Memory> Reader<'_, M> {
         check_source()
     }
 
+    /// `manager` is the controller's unit manager reference.
     fn deployments(
         &self,
         battle: &Battle,
+        manager: u64,
         local: &Local,
         keys: &[(u64, String)],
         mut place: impl FnMut(&str, u64, u32),
     ) -> io::Result<()> {
         let controller = battle.identity.controller;
-        let manager = self.ptr(controller, UNIT_MANAGER)?;
         let characters = field64(
             &self.fields::<{ CHARACTERS as usize + 8 }>(
                 manager,
@@ -3114,17 +3131,19 @@ mod tests {
 
     #[test]
     fn switching_view_during_placement_keeps_only_the_already_validated_counters() {
+        /// The view switches once the counters' recheck has read the clock, the second clock
+        /// read of a poll: placement follows.
         struct Switch {
             scene: Scene,
-            placing: Cell<bool>,
+            clock_reads: Cell<u32>,
         }
         impl Memory for Switch {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if covers(address, bytes, CTRL + LEVEL_ID) {
-                    self.placing.set(true);
+                if covers(address, bytes, CLOCK_AT) {
+                    self.clock_reads.set(self.clock_reads.get() + 1);
                 }
-                if self.placing.get() {
+                if self.clock_reads.get() >= 2 {
                     patch(address, bytes, OBSERVER + 0x1c, &[2]);
                 }
                 Ok(())
@@ -3143,7 +3162,7 @@ mod tests {
         ] {
             let mut switch = Switch {
                 scene: Scene::new(),
-                placing: Cell::new(false),
+                clock_reads: Cell::new(0),
             };
             let mut decoder = Decoder::default();
             switch.scene.clock(240, 10 * SECOND);
