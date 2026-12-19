@@ -306,6 +306,16 @@ impl<M: Memory> Reader<'_, M> {
         }))
     }
 
+    /// Whether the observer and the garrison state machine still show what verified `local`.
+    /// Cheap enough for every camera read; statistics polls verify ownership itself.
+    pub(super) fn same_view(&self, local: &Local) -> io::Result<bool> {
+        Ok(self.ptr(local.machine, CURRENT_STATE)? == local.state
+            && self.number(local.machine, STATE_ID)? == self.number(local.state, STATE)?
+            && self.number(local.state, SUB_STATE)? == local.sub
+            && self.ptr(local.id.center, OBSERVER)? == local.observer
+            && self.bytes::<16>(local.observer, OBSERVER_INDICES)? == local.indices)
+    }
+
     /// A stale card can still point at a character. Require the live slot, owning seat,
     /// card key and both directions of the card/character association to agree.
     pub(super) fn local_units(

@@ -225,7 +225,7 @@ function receipt(args, sequence, overlay = args.settings.overlay, deliveryError 
 
 test('legacy settings save independent rates and require an opt-in for recording', async () => {
   const store = freshSettings({ keepSeconds: 90 });
-  const defaults = { sampleHz: 50, cameraHz: 60, refreshHz: 25, recordCaptures: false };
+  const defaults = { sampleHz: 20, cameraHz: 60, refreshHz: 25, recordCaptures: false };
   expect(store.draft.overlay).toMatchObject(defaults);
   store.draft.overlay.sampleHz = 100;
   store.draft.overlay.cameraHz = 72;
@@ -258,7 +258,7 @@ test('sampling and redraw controls normalize hand-edited values to whole Hz with
   expect(fillOverlay({ cameraHz: 120 }).cameraHz).toBe(100);
   const invalid = { sampleHz: '75', cameraHz: '80', refreshHz: null, recordCaptures: 'true' };
   expect(fillOverlay(invalid)).toMatchObject({
-    sampleHz: 50,
+    sampleHz: 20,
     cameraHz: 60,
     refreshHz: 25,
     recordCaptures: false,

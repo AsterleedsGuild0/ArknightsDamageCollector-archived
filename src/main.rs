@@ -145,7 +145,7 @@ fn run() -> io::Result<()> {
             println!(
                 "Usage: arknights-damage-collector [--output-dir <directory>] [--sample-hz <1-100>] [--allow-uac | --no-uac]\n\n\
                  Records validated {} damage frames locally in batches. Ctrl+C flushes and stops.\n\
-                 --sample-hz: target battle samples per second (default 50).\n\
+                 --sample-hz: target battle samples per second (default 20).\n\
                  Default output: %LOCALAPPDATA%\\ArknightsDamageCollector\\captures\n\
                  UAC may be requested once for a read-only worker if Windows denies the verified game's read handle.\n\
                  By default, this is allowed only when stdin, stdout and stderr are all terminals.\n\
@@ -933,7 +933,7 @@ mod tests {
         let Invocation::Collect { sample_hz, .. } = parse(&[]).unwrap() else {
             unreachable!()
         };
-        assert_eq!(protocol::interval(sample_hz), Duration::from_millis(20));
+        assert_eq!(protocol::interval(sample_hz), Duration::from_millis(50));
         for (rate, millis) in [("1", 1000), ("25", 40), ("100", 10)] {
             let Invocation::Collect { sample_hz, .. } = parse(&["--sample-hz", rate]).unwrap()
             else {

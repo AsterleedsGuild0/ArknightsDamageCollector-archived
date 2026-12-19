@@ -22,7 +22,7 @@ const positioned = { ...common, dock: Number(dockModes.inside), dockY: -1 };
 
 export const overlayDefaults = {
   keepSeconds: 0,
-  sampleHz: 50,
+  sampleHz: 20,
   cameraHz: 60,
   refreshHz: 25,
   recordCaptures: false,

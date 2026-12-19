@@ -8,7 +8,7 @@ pub const MAX_SAMPLE_GAP_SECONDS: f64 = 3.0;
 pub const EVENT_PREFIX: &str = "adc-state ";
 pub const OVERLAY_ENV: &str = "ARKNIGHTS_DAMAGE_OVERLAY_EVENTS";
 
-pub const DEFAULT_SAMPLE_HZ: u32 = 50;
+pub const DEFAULT_SAMPLE_HZ: u32 = 20;
 pub const DEFAULT_CAMERA_HZ: u32 = 60;
 pub const MAX_HZ: u32 = 100;
 // Overlay → collector stdin: a rate in Hz or a recording/lifetime command.

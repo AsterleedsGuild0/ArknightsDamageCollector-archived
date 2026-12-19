@@ -3,7 +3,7 @@ mod garrison;
 use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase, board_key};
 use garrison::{Engagement, Local, View};
 use std::collections::{BTreeMap, HashSet, btree_map::Entry};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -117,7 +117,7 @@ struct CounterSource {
     rows: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct MapSource {
     level_id: u64,
     map: u64,
@@ -128,19 +128,9 @@ struct MapSource {
     layout: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Deployments {
-    manager: u64,
-    characters: u64,
-    items: u64,
-    placed: u32,
-    bindings: u64,
-}
-
 struct Placement {
     board: Board,
     map: MapSource,
-    deployments: Deployments,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,14 +140,12 @@ struct CameraScope {
     statics: u64,
     side: u32,
     local: Local,
-    counters: CounterSource,
-    map: MapSource,
-    deployments: Deployments,
     round: u64,
     key: u64,
 }
 
-/// A nonempty placement verified by statistics. Contains no pose and owns no memory handle.
+/// A nonempty placement verified by statistics, which re-verify ownership and the formation
+/// at every poll and replace or revoke the target. Contains no pose and owns no memory handle.
 pub(crate) struct CameraTarget {
     scope: CameraScope,
     classes: Arc<Classes>,
@@ -204,27 +192,12 @@ impl CameraTarget {
                 && battle.time() >= time,
             "camera battle changed",
         )?;
-        let controller = battle.identity.controller;
-        let check_view = || {
-            require(
-                reader.phase(&battle)? == View::Local(scope.local)
-                    && reader.counter_source(controller)? == Some(scope.counters),
-                "camera ownership changed",
-            )?;
-            reader.check_map(controller, scope.map)
-        };
-        // Check the local bindings without reading a damage row or locating any tile on the
-        // grid. Recheck even after a failed pose: the fixed fallback also requires ownership.
-        let check_deployments = || {
-            require(
-                reader.deployments(&battle, &scope.local, |_, _, _| {})? == scope.deployments,
-                "camera deployments changed",
-            )
-        };
+        // Between statistics polls, a switch of the viewed seat or of the garrison state must
+        // still hide the labels at once. Recheck even after a failed pose: the fixed fallback
+        // also requires the local view.
+        let check_view = || require(reader.same_view(&scope.local)?, "camera view changed");
         check_view()?;
-        check_deployments()?;
         let pose = reader.camera(image).ok();
-        check_deployments()?;
         check_view()?;
         // A forward tick is normal, including during this read. A rewind is not.
         let (frame, time) = reader.checked_clock(&battle)?;
@@ -494,13 +467,73 @@ impl Decoder {
             ended || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
         });
         let continuing = previous.is_some();
-        if !continuing {
-            self.round = self
-                .round
+        let round = if continuing {
+            self.round
+        } else {
+            self.round
                 .checked_add(1)
-                .ok_or_else(|| invalid("round marker overflow"))?;
-        }
+                .ok_or_else(|| invalid("round marker overflow"))?
+        };
 
+        // Read the tiles before committing this poll: a torn placement skips the whole poll,
+        // so a frame never loses its board to a torn read. Losing ownership keeps the counters,
+        // which passed their own recheck, but breaks the interval after this frame.
+        let mut lost = false;
+        let board = if let View::Local(local) = &view
+            && table.is_some()
+            && !ended
+            && !operators.is_empty()
+        {
+            let controller = battle.identity.controller;
+            // An unavailable board can coincide with a view switch, which the recheck reports.
+            let placement = match reader.board(&battle, local) {
+                Ok(Some(mut placement)) if reader.check_map(controller, placement.map).is_ok() => {
+                    if inline_camera && !placement.board.units.is_empty() {
+                        placement.board.camera = reader.camera(image).ok();
+                    }
+                    Ok(Some(placement))
+                }
+                Err(error) if torn(&error) => Err(error),
+                _ => Ok(None),
+            };
+            match (
+                recheck().and_then(|same| stable(same, "battle clock advanced")),
+                placement,
+            ) {
+                (Err(error), _) if !torn(&error) => {
+                    lost = true;
+                    None
+                }
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+                (Ok(()), Ok(placement)) => placement.map(|Placement { board, .. }| {
+                    if !inline_camera && !board.units.is_empty() {
+                        let scope = CameraScope {
+                            root: battle.root,
+                            identity: battle.identity,
+                            statics: battle.statics,
+                            side: battle.side,
+                            local: *local,
+                            round,
+                            key: board_key(
+                                &board.level,
+                                board.width,
+                                board.height,
+                                board
+                                    .units
+                                    .iter()
+                                    .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
+                            ),
+                        };
+                        *verified = Some((scope, frame, time));
+                    }
+                    board
+                }),
+            }
+        } else {
+            None
+        };
+
+        self.round = round;
         // Only an observed empty local table proves a clean baseline. A missing
         // pointer is not an empty table. Sampling is best effort, not an event log.
         let sampled = Instant::now();
@@ -512,7 +545,7 @@ impl Decoder {
                         || time - last.time > (MAX_SAMPLE_GAP_SECONDS * SECOND as f64) as i64
                         || sampled.duration_since(last.sampled) > Duration::from_secs(2)
                 }));
-        self.interrupted = false;
+        self.interrupted = lost;
         // The frame moves to the recorder. Reuse the decoder's keys between polls.
         let mut counters = BTreeMap::new();
         if !ended {
@@ -539,67 +572,8 @@ impl Decoder {
             estimated,
             counters,
         });
-        // The counters already passed a strict recheck. A later tick only makes the
-        // tiles stale; losing ownership also breaks the interval after this frame.
-        let board = if let (View::Local(local), Some(counters)) = (&view, table)
-            && !ended
-            && !operators.is_empty()
-        {
-            // An unavailable board can coincide with a view switch.
-            let mut placement = reader.board(&battle, local).ok().flatten();
-            if inline_camera
-                && let Some(placement) = &mut placement
-                && !placement.board.units.is_empty()
-            {
-                placement.board.camera = reader.camera(image).ok();
-            }
-            let placement =
-                placement.filter(|p| reader.check_map(battle.identity.controller, p.map).is_ok());
-            match recheck() {
-                Ok(true) => placement.map(
-                    |Placement {
-                         board,
-                         map,
-                         deployments,
-                     }| {
-                        if !inline_camera && !board.units.is_empty() {
-                            let scope = CameraScope {
-                                root: battle.root,
-                                identity: battle.identity,
-                                statics: battle.statics,
-                                side: battle.side,
-                                local: *local,
-                                counters,
-                                map,
-                                deployments,
-                                round: self.round,
-                                key: board_key(
-                                    &board.level,
-                                    board.width,
-                                    board.height,
-                                    board
-                                        .units
-                                        .iter()
-                                        .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
-                                ),
-                            };
-                            *verified = Some((scope, frame, time));
-                        }
-                        board
-                    },
-                ),
-                Ok(false) => None,
-                Err(error) if torn(&error) => None,
-                Err(_) => {
-                    self.interrupted = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let frame = Frame {
-            round_marker: self.round,
+            round_marker: round,
             frame,
             game_seconds: time as f64 / SECOND as f64,
             ended,
@@ -607,7 +581,7 @@ impl Decoder {
             operators,
             board,
         };
-        Ok(if self.interrupted {
+        Ok(if lost {
             Snapshot::Interrupted(frame)
         } else {
             Snapshot::Live(frame)
@@ -837,7 +811,7 @@ impl<M: Memory> Reader<'_, M> {
         let mut tile_data = vec![0; (8 * tile_count) as usize];
         self.read(tiles, ARRAY_DATA, &mut tile_data)?;
         let mut units = Vec::new();
-        let deployments = self.deployments(battle, local, |key, data, height| {
+        self.deployments(battle, local, |key, data, height| {
             // The tile's place is the one grid cell holding its data's index.
             let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
             let mut places = cells
@@ -884,7 +858,6 @@ impl<M: Memory> Reader<'_, M> {
                 camera: None,
             },
             map,
-            deployments,
         }))
     }
 
@@ -939,7 +912,7 @@ impl<M: Memory> Reader<'_, M> {
         battle: &Battle,
         local: &Local,
         mut place: impl FnMut(&str, u64, u32),
-    ) -> io::Result<Deployments> {
+    ) -> io::Result<()> {
         let controller = battle.identity.controller;
         let manager = self.ptr(controller, UNIT_MANAGER)?;
         self.object(manager, "UnitManager", "Torappu.Battle")?;
@@ -956,8 +929,6 @@ impl<M: Memory> Reader<'_, M> {
         let mut slots = [0; 8 * MAX_UNITS as usize];
         let slots = &mut slots[..(8 * count) as usize];
         self.read(items, ARRAY_DATA, slots)?;
-        let mut placed = 0;
-        let mut bindings = 0u64;
         let mut text = [0; MAX_KEY * 2];
         self.local_units(local, battle.side, slots, |unit| {
             let id = self.ptr(unit, UNIT_ID)?;
@@ -979,13 +950,7 @@ impl<M: Memory> Reader<'_, M> {
                     && self.ptr(unit, ROOT_TILE)? == tile
                     && self.ptr(tile, TILE_DATA)? == data,
                 "unit placement changed",
-            )?;
-            // The card table may reorder without changing the deployed local units.
-            let mut hash = DefaultHasher::new();
-            (unit, key, tile, data, height).hash(&mut hash);
-            placed += 1;
-            bindings = bindings.wrapping_add(hash.finish());
-            Ok(())
+            )
         })?;
         let mut again = [0; 8 * MAX_UNITS as usize];
         let again = &mut again[..slots.len()];
@@ -997,14 +962,7 @@ impl<M: Memory> Reader<'_, M> {
                 && self.ptr(characters, UNIT_ITEMS)? == items
                 && u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?)) == count,
             "units changed while reading",
-        )?;
-        Ok(Deployments {
-            manager,
-            characters,
-            items,
-            placed,
-            bindings,
-        })
+        )
     }
 
     fn camera(&self, image: Image) -> io::Result<CameraPose> {
@@ -1249,6 +1207,8 @@ pub(crate) fn torn(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    mod bench;
 
     const IMAGE: Image = Image {
         base: 0x4000_0000,
@@ -2356,8 +2316,9 @@ mod tests {
         scene.u64(0x66_100 + TILE_DATA, 0x57_100);
         scene.u64(0x57_100, 0x58_000);
         scene.u32(0x57_100 + HEIGHT_TYPE, 0);
-        assert!(target.read(&scene, IMAGE).is_err());
+        // The camera reader leaves the formation to statistics, which replace the target.
         let moved = stats_target(&mut decoder, &scene);
+        assert!(target.read(&scene, IMAGE).is_err());
         assert_ne!(moved.board_key(), target.board_key());
         assert_eq!(moved.round_marker(), target.round_marker());
         scene.clock(89, 4 * SECOND);
@@ -2458,22 +2419,6 @@ mod tests {
     }
 
     #[test]
-    fn camera_floor_survives_a_tick_during_placement() {
-        assert_camera_floor_survives(|decoder, scene| {
-            let advancing = AdvanceDuringPlacement {
-                scene,
-                placing: Cell::new(false),
-            };
-            let Snapshot::Live(frame) = decoder.sample_stats(&advancing, IMAGE).unwrap() else {
-                panic!("expected verified counters without placement");
-            };
-            assert_eq!((frame.frame, frame.game_seconds), (95, 4.0));
-            assert_eq!(frame.operators["char_example"].physical, 15.5);
-            assert!(frame.board.is_none());
-        });
-    }
-
-    #[test]
     fn camera_floor_survives_invalid_statistics() {
         assert_camera_floor_survives(|decoder, scene| {
             scene.u32(VALUES + 4, f32::NAN.to_bits());
@@ -2485,52 +2430,70 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_target_rejects_changed_battle_view_map_and_deployment_ownership() {
+    fn a_camera_target_rejects_a_changed_battle_or_view_and_statistics_revoke_the_rest() {
         let mut scene = Scene::new();
         scene.camera(VIEW);
         let target = stats_target(&mut Decoder::default(), &scene);
         for (at, original, changed) in [
             (OBSERVER + 0x1c, SEAT, 2), // spectating
             (OBSERVER + 0x24, SEAT, 2), // cached view belongs to another seat
-            (CENTER + 0x38, SEAT, 2),
-            (CENTER + 0x3c, 11, 12),
-            (MACHINE + 0x5c, 4, 9), // paused
-            (MACHINE + 0x5c, 4, 7), // settling
-            (ACTIVE + 0x18, 3, 4),  // end of this battle
+            (MACHINE + 0x5c, 4, 9),     // paused
+            (MACHINE + 0x5c, 4, 7),     // settling
+            (ACTIVE + 0x18, 3, 4),      // end of this battle
             (CTRL + PLAYER_SIDE, 1, 2),
-            (AREA - 4, SEAT, 2),        // local seat no longer owns this side
-            (CARD + 0x30, SEAT, 2),     // deployed operator belongs to someone else
-            (LOCAL + 0x548, 40, 41),    // stale card association
-            (CHARS + UNIT_COUNT, 3, 1), // gone from the live slots
-            (0x57_400 + HEIGHT_TYPE, 1, 0),
         ] {
             scene.u32(at, changed);
             assert!(target.read(&scene, IMAGE).is_err(), "{at:x}");
             scene.u32(at, original);
         }
-        for (at, original) in [
-            (CTRL + NATIVE, 0x20_000),
-            (CTRL + MAP_DATA, MAPD),
-            (CTRL + LEVEL_ID, 0x68_000),
-            (MAPD + MAP_GRID, GRID),
-            (MAPD + MAP_TILES, TILES),
-            (GRID + ARRAY_LENGTH, 6),
-            (TILES + ARRAY_LENGTH, 6),
-            (TILES + ARRAY_DATA + 8 * 4, 0x57_400),
-            (LOG + OWNER, CTRL),
-            (LOCAL + ROOT_TILE, 0x66_000),
-        ] {
-            scene.u64(at, 0);
-            assert!(target.read(&scene, IMAGE).is_err(), "{at:x}");
-            scene.u64(at, original);
-        }
-        scene.put(FINISHED, &[1]);
+        scene.u64(CTRL + NATIVE, 0);
         assert!(target.read(&scene, IMAGE).is_err());
-        scene.put(FINISHED, &[0]);
+        scene.u64(CTRL + NATIVE, 0x20_000);
         for (frame, time) in [(59, 3 * SECOND), (61, SECOND)] {
             scene.clock(frame, time);
             assert!(target.read(&scene, IMAGE).is_err());
         }
+        scene.clock(60, 2 * SECOND + SECOND / 2);
+        assert!(target.read(&scene, IMAGE).unwrap().is_some());
+
+        // Ownership, the map and the formation are verified by the next statistics poll,
+        // which revokes or replaces the target it verified before.
+        let revoked = |scene: &mut Scene, change: &dyn Fn(&mut Scene)| {
+            let mut decoder = Decoder::default();
+            let target = stats_target(&mut decoder, scene);
+            let original = scene.bytes.clone();
+            change(scene);
+            let _ = decoder.sample_stats(scene, IMAGE);
+            let current = decoder.camera_target();
+            scene.bytes = original;
+            current.is_none_or(|current| !Arc::ptr_eq(&current, &target))
+                && target.read(scene, IMAGE).is_err()
+        };
+        for (at, changed) in [
+            (CENTER + 0x38, 2),
+            (CENTER + 0x3c, 12),
+            (AREA - 4, 2),           // local seat no longer owns this side
+            (CARD + 0x30, 2),        // deployed operator belongs to someone else
+            (LOCAL + 0x548, 41),     // stale card association
+            (CHARS + UNIT_COUNT, 1), // gone from the live slots
+            (0x57_400 + HEIGHT_TYPE, 0),
+        ] {
+            assert!(revoked(&mut scene, &|s| s.u32(at, changed)), "{at:x}");
+        }
+        for at in [
+            CTRL + MAP_DATA,
+            CTRL + LEVEL_ID,
+            MAPD + MAP_GRID,
+            MAPD + MAP_TILES,
+            GRID + ARRAY_LENGTH,
+            TILES + ARRAY_LENGTH,
+            TILES + ARRAY_DATA + 8 * 4,
+            LOG + OWNER,
+            LOCAL + ROOT_TILE,
+        ] {
+            assert!(revoked(&mut scene, &|s| s.u64(at, 0)), "{at:x}");
+        }
+        assert!(revoked(&mut scene, &|s| s.put(FINISHED, &[1])));
     }
 
     /// Replaces one field starting with the second pose read or the following guard reads.
@@ -2563,11 +2526,9 @@ mod tests {
         scene.clock(100, 5 * SECOND);
         for (at, value, valid) in [
             (CLOCK_AT, 99, false), // newer than the statistics anchor, but a rewind during the read
-            (AREA - 4, 2, false),
-            (CARD + 0x30, 2, false),
+            (OBSERVER + 0x18, 2, false),
             (MACHINE + 0x5c, 9, false),
-            (CTRL + MAP_DATA, 0, false),
-            (GRID + ARRAY_DATA, (1 << 16) | 4, false),
+            (CTRL + PLAYER_SIDE, 2, false),
             (CLOCK_AT, 101, true),
         ] {
             let race = AfterPose {
@@ -2585,19 +2546,19 @@ mod tests {
         }
         assert!(target.read(&scene, IMAGE).is_err()); // final check already saw frame 101
         scene.clock(101, 5 * SECOND);
-        scene.u32(CARD + 0x30, 2);
+        scene.u32(OBSERVER + 0x18, 2);
         let restored = AfterPose {
             scene: &scene,
-            at: CARD + 0x30,
+            at: OBSERVER + 0x18,
             value: SEAT,
             seen: Cell::new(false),
         };
         assert!(target.read(&restored, IMAGE).is_err());
-        scene.u32(CARD + 0x30, SEAT);
+        scene.u32(OBSERVER + 0x18, SEAT);
         scene.u32(VIEW + CAMERA_POSE + 28, f32::NAN.to_bits());
         let race = AfterPose {
             scene: &scene,
-            at: AREA - 4,
+            at: OBSERVER + 0x18,
             value: 2,
             seen: Cell::new(false),
         };
@@ -2705,7 +2666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_board_moving_mid_read_is_left_out_and_a_tile_is_never_guessed() {
+    fn a_board_moving_mid_read_skips_the_poll_and_a_tile_is_never_guessed() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         scene.u32(0x17_000 + LIST_HEAD + 8, 0);
@@ -2715,69 +2676,20 @@ mod tests {
             scene: &scene,
             reads: Cell::new(0),
         };
-        let frame = live(&mut decoder, &moving);
-        assert_eq!((frame.board, frame.operators.len()), (None, 1));
+        assert!(matches!(
+            decoder.sample(&moving, IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
         assert!(!live(&mut decoder, &scene).estimated);
         let target = stats_target(&mut decoder, &scene);
-        scene.camera(VIEW);
-        // Two cells naming the operator's tile leave its place unknown even before statistics poll.
+        // Two cells naming the operator's tile leave its place unknown: the next poll
+        // leaves the unit out and revokes the target.
         scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
+        let Snapshot::Live(frame) = decoder.sample_stats(&scene, IMAGE).unwrap() else {
+            panic!("expected live statistics");
+        };
+        assert_eq!(frame.board.unwrap().units, []);
         assert!(target.read(&scene, IMAGE).is_err());
-        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
-    }
-
-    struct AdvanceDuringPlacement<'a> {
-        scene: &'a Scene,
-        placing: Cell<bool>,
-    }
-
-    impl Memory for AdvanceDuringPlacement<'_> {
-        fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-            self.scene.read(address, bytes)?;
-            if address == ITEMS + ARRAY_DATA {
-                self.placing.set(true);
-            }
-            if address == CLOCK_AT && self.placing.get() {
-                let advanced = word32(bytes) + 1;
-                bytes[..4].copy_from_slice(&advanced.to_le_bytes());
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_clock_tick_during_the_board_read_keeps_the_damage_frame_without_a_board() {
-        for advance in [false, true] {
-            let mut scene = Scene::new();
-            let mut decoder = Decoder::default();
-            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
-            live(&mut decoder, &scene);
-            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-            for (number, damage) in [(60, 100f32), (75, 110.), (90, 120.)] {
-                scene.clock(number, i64::from(number) * SECOND / 24);
-                scene.u32(VALUES + 4, damage.to_bits());
-                let ticking = advance && number == 60;
-                let sample = if ticking {
-                    decoder.sample_stats(
-                        &AdvanceDuringPlacement {
-                            scene: &scene,
-                            placing: Cell::new(false),
-                        },
-                        IMAGE,
-                    )
-                } else {
-                    decoder.sample_stats(&scene, IMAGE)
-                };
-                let Snapshot::Live(frame) = sample.unwrap() else {
-                    panic!("expected live statistics");
-                };
-                assert_eq!(frame.frame, number);
-                assert_eq!(frame.board.is_none(), ticking);
-                assert_eq!(decoder.camera_target().is_none(), ticking);
-                assert_eq!(frame.operators["char_example"].physical, f64::from(damage));
-                assert!(!frame.estimated);
-            }
-        }
     }
 
     #[test]
@@ -3011,8 +2923,9 @@ mod tests {
         scene.u32(0x17_000 + LIST_HEAD + 8, 2);
         let target = stats_target(&mut decoder, &scene);
         for (trigger, at, index) in [
-            // The battle clock moves from frame 60 to 61.
+            // The battle clock moves from frame 60 to 61 during the counters or the board.
             (VALUES, CLOCK_AT, 0),
+            (ITEMS + ARRAY_DATA, CLOCK_AT, 0),
             // The version of the damage list, the counter rows and the garrison singletons.
             (VALUES, 0x1d_000 + LIST_HEAD, 12),
             (VALUES, 0x17_000 + LIST_HEAD, 12),

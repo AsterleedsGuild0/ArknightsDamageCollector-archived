@@ -91,7 +91,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - 每个指针都用 `pointer()` 检查地址范围和 8 字节对齐；每个托管对象都检查 IL2CPP 类名和命名空间。IL2CPP 类不会移动也不会改名，所以由解码器及其镜头目标共享的 `Classes` 记住每个已验证的（类指针、类名、命名空间）：之后同类对象只需读一次，而不是四次。
   - 使用有上限的定长缓冲区（`MAX_ROWS = 128`、`MAX_KEY = 110`）。
   - `BattleController.playerSide` 表示战斗区域对应的阵营，不是阶段或玩家席位。读取计数前先核对卫戍协议状态、`selfPlayerIndex`、观战索引和己方是否独占统计阵营。普通战斗还要检查己方席位的 `SelfBattleRoundStatus`。观战或当前阵营归属不清时不读取计数。切回己方后恢复采集，将可能混入其他视角的计数标为估算。
-  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。读取被并发修改不算数据错误：时钟前进，以及列表、字典、条目或单位槽位在两次读取之间变化，都用 `stable` 报告，解码器返回 `Snapshot::Skipped`。Wine 下每次读取约 15 µs，一次数百次读取的战斗采样经常会跨过 30 Hz 的战斗时钟。对局身份、状态、阵营、视角、计数来源和指针的变化仍用 `require`。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。若仅是读取被并发修改，只省略棋盘。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
+  - 复核干员条目、列表头、计数来源和卫戍协议归属，再用 `same_tick` 核对对局身份、状态、阵营和时钟。任一项不一致就拒绝整帧。读取被并发修改不算数据错误：时钟前进，以及列表、字典、条目或单位槽位在两次读取之间变化，都用 `stable` 报告，解码器返回 `Snapshot::Skipped`。Wine 下每次读取约 15 µs，一次数百次读取的战斗采样经常会跨过 30 Hz 的战斗时钟。对局身份、状态、阵营、视角、计数来源和指针的变化仍用 `require`。尝试读取可选棋盘后，即使没读到棋盘，也要再次复核计数来源、视角和对局。棋盘读取被并发修改时跳过整次轮询，除非复核发现归属已变，所以帧不会因为读取被并发修改而缺少棋盘。`CameraTarget::read` 只核对对局身份、阵营和时钟下限，并在读取镜头前后用 `same_view` 核对观战索引和卫戍协议状态机；每次统计轮询都会重新核实归属和布阵，并替换或撤销镜头目标。若因归属变化等原因复核报错，用 `Snapshot::Interrupted` 返回已验证的计数，省略棋盘。
   - `Reader::board` 将 `runtimeCard2Chess` 与 `UnitManager.<characters>` 中的有效槽位（`m_items` 前 `<count>` 项）交叉核对。要求 `ChessInst.playerIndex` 属于己方、阵营一致、卡片键与两个对象的 `cardUid` 一致，且 `Character` 的 ID 以 `char_` 开头。
   - 沿 `m_rootTile` → `Tile._data` → `TileData.heightType` 读取高度类型。在 `MapData.tiles` 中找到地块数据的索引，再在 `MapData.map`（按行排列的 `Int16[,]`）中查找唯一对应的格子。找不到唯一格子就跳过该单位，不猜位置。棋盘读取或校验失败（包括复核有效槽位、数量和引用时发现变化）只令 `board: None`，不丢弃伤害帧。
   - 格式错误的数据既不算 `Waiting`，也不当成零。
@@ -100,7 +100,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - `CharAdvancedStats` 槽位：物理 `1`、法术 `2`、真实 `3`、治疗 `4`（`healing`）、元素 `5`；忽略槽位 `0`。
   - 只保留以 `char_` 开头的键。
 - **`unsafe`**：只允许出现在 Win32 调用处。`src/windows.rs` 为每个 `unsafe` 块写了 `// SAFETY:` 注释；`src/uac.rs` 以及 `src/main.rs` 中 `single_instance()` 的大部分 `unsafe` 块没有。新获得的句柄要立即包装成 `OwnedHandle`（参见 `uac::owned`）。其他资源使用 RAII 守卫（`TrustState`、`ComApartment`、`SecurityDescriptor`）。
-- **采集器并发**：连接游戏的进程（含提权路径）使用原生统计线程和镜头线程，共享同一个通过验证的只读 `Game`。统计采样（`sampleHz`，默认 50）使用容量为 8 的有序消息队列。只有统计线程持有 `Decoder`，只有父进程分配观测序号和写盘。镜头检测（`cameraHz`，默认 60）和浮窗绘制（`refreshHz`，默认 25）独立调度。三项均为 1–100 Hz，跳过错过的周期。丢失己方视角时立即失效，切换目标时丢弃尚未完成的旧镜头读取，正常停止时先排空统计队列。
+- **采集器并发**：连接游戏的进程（含提权路径）使用原生统计线程和镜头线程，共享同一个通过验证的只读 `Game`。统计采样（`sampleHz`，默认 20）使用容量为 8 的有序消息队列。只有统计线程持有 `Decoder`，只有父进程分配观测序号和写盘。镜头检测（`cameraHz`，默认 60）和浮窗绘制（`refreshHz`，默认 25）独立调度。三项均为 1–100 Hz，跳过错过的周期。丢失己方视角时立即失效，切换目标时丢弃尚未完成的旧镜头读取，正常停止时先排空统计队列。
 - **测试注入点**：`battle::Memory`、`worker::serve` 的 `send` 闭包、`Consent::may_launch` 的 `is_elevated` 闭包。
 - **状态管理**：状态放在明确的枚举和小结构体里，例如 `Status`、`Source::{Local, Elevated}`、`Attached`、`Consent(bool)`、`Decoder { tracking, round }`、`RoundHistory { last }`。需要新状态时扩展这些类型，不要额外添加零散的布尔标志。
 - **语言**：文档成对维护：英文版 `README.md`、`AGENTS.md`，简体中文版 `README.zh-CN.md`、`AGENTS.zh-CN.md`。修改其中一份时，要在同一次改动中同步另一种语言的版本。代码、注释、CLI 帮助和控制台文本使用英文。命令、路径和代码标识保留原文。
