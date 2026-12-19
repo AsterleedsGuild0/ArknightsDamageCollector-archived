@@ -787,23 +787,22 @@ impl<M: Memory> Reader<'_, M> {
     /// is named.
     fn board(&self, battle: &Battle, local: &Local) -> io::Result<Option<Placement>> {
         let controller = battle.identity.controller;
-        let level_id = self.ptr(controller, LEVEL_ID)?;
+        let (map, level_id) = self.map_source(controller)?;
         if level_id == 0 {
             return Ok(None);
         }
         let level = self
             .ascii(level_id, b"_#.-/", &mut [0; MAX_LEVEL * 2])?
             .to_owned();
-        let map = self.ptr(controller, MAP_DATA)?;
-        self.object(map, "MapData", "Torappu")?;
-        let grid = self.ptr(map, MAP_GRID)?;
-        self.object(grid, "Int16[,]", "System")?;
-        let (rows, cols) = self.grid_size(grid)?;
+        let fields = self.fields::<{ MAP_TILES as usize + 8 }>(map, "MapData", "Torappu")?;
+        let (grid, tiles) = (field64(&fields, MAP_GRID), field64(&fields, MAP_TILES));
+        let (rows, cols) = self.grid_size(&self.fields(grid, "Int16[,]", "System")?)?;
         let mut cells = vec![0; (2 * rows * cols) as usize];
         self.read(grid, ARRAY_DATA, &mut cells)?;
-        let tiles = self.ptr(map, MAP_TILES)?;
-        self.object(tiles, "TileData[]", "Torappu")?;
-        let tile_count = self.ptr(tiles, ARRAY_LENGTH)?;
+        let tile_count = field64(
+            &self.fields::<{ ARRAY_LENGTH as usize + 8 }>(tiles, "TileData[]", "Torappu")?,
+            ARRAY_LENGTH,
+        );
         require(
             (1..=MAX_MAP_SIDE * MAX_MAP_SIDE).contains(&tile_count),
             "invalid map tiles",
@@ -861,15 +860,22 @@ impl<M: Memory> Reader<'_, M> {
         }))
     }
 
-    fn grid_size(&self, grid: u64) -> io::Result<(u64, u64)> {
-        let bounds = self.bytes::<32>(self.ptr(grid, ARRAY_BOUNDS)?, 0)?;
+    /// `BattleController.m_mapData` and `.<levelId>k__BackingField` in one read.
+    fn map_source(&self, controller: u64) -> io::Result<(u64, u64)> {
+        let fields = self.bytes::<{ (LEVEL_ID - MAP_DATA) as usize + 8 }>(controller, MAP_DATA)?;
+        Ok((word64(&fields), field64(&fields, LEVEL_ID - MAP_DATA)))
+    }
+
+    /// `grid` holds an `Int16[,]` header: its bounds pointer and total length.
+    fn grid_size(&self, grid: &[u8; ARRAY_LENGTH as usize + 8]) -> io::Result<(u64, u64)> {
+        let bounds = self.bytes::<32>(field64(grid, ARRAY_BOUNDS), 0)?;
         let (rows, cols) = (word64(&bounds), word64(&bounds[16..]));
         require(
             word32(&bounds[8..]) == 0
                 && word32(&bounds[24..]) == 0
                 && (1..=MAX_MAP_SIDE).contains(&rows)
                 && (1..=MAX_MAP_SIDE).contains(&cols)
-                && self.ptr(grid, ARRAY_LENGTH)? == rows * cols,
+                && field64(grid, ARRAY_LENGTH) == rows * cols,
             "invalid map grid",
         )?;
         Ok((rows, cols))
@@ -877,12 +883,12 @@ impl<M: Memory> Reader<'_, M> {
 
     fn check_map(&self, controller: u64, map: MapSource) -> io::Result<()> {
         let check_source = || {
+            let fields = self.bytes::<16>(map.map, MAP_GRID)?;
             require(
-                self.ptr(controller, LEVEL_ID)? == map.level_id
-                    && self.ptr(controller, MAP_DATA)? == map.map
-                    && self.ptr(map.map, MAP_GRID)? == map.grid
-                    && self.ptr(map.map, MAP_TILES)? == map.tiles
-                    && self.grid_size(map.grid)? == map.size
+                self.map_source(controller)? == (map.map, map.level_id)
+                    && word64(&fields) == map.grid
+                    && word64(&fields[8..]) == map.tiles
+                    && self.grid_size(&self.bytes(map.grid, 0)?)? == map.size
                     && self.ptr(map.tiles, ARRAY_LENGTH)? == map.tile_count,
                 "map changed while reading",
             )
@@ -915,52 +921,59 @@ impl<M: Memory> Reader<'_, M> {
     ) -> io::Result<()> {
         let controller = battle.identity.controller;
         let manager = self.ptr(controller, UNIT_MANAGER)?;
-        self.object(manager, "UnitManager", "Torappu.Battle")?;
-        let characters = self.ptr(manager, CHARACTERS)?;
-        self.object(characters, "UnorderedArray`1", "Torappu")?;
-        let items = self.ptr(characters, UNIT_ITEMS)?;
-        self.object(items, "Unit[]", "Torappu.Battle")?;
+        let characters = field64(
+            &self.fields::<{ CHARACTERS as usize + 8 }>(
+                manager,
+                "UnitManager",
+                "Torappu.Battle",
+            )?,
+            CHARACTERS,
+        );
+        let header =
+            self.fields::<{ UNIT_COUNT as usize + 4 }>(characters, "UnorderedArray`1", "Torappu")?;
+        let (items, count) = (field64(&header, UNIT_ITEMS), field32(&header, UNIT_COUNT));
         // Slots past the count keep units that left the field, still pointing at their tiles.
-        let count = u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?));
-        require(
-            count <= self.ptr(items, ARRAY_LENGTH)? && count <= MAX_UNITS,
-            "invalid unit count",
-        )?;
-        let mut slots = [0; 8 * MAX_UNITS as usize];
-        let slots = &mut slots[..(8 * count) as usize];
-        self.read(items, ARRAY_DATA, slots)?;
+        let count = u64::from(count);
+        require(count <= MAX_UNITS, "invalid unit count")?;
+        // The array's header and its live slots in one read.
+        let mut array = [0; (ARRAY_DATA + 8 * MAX_UNITS) as usize];
+        let array = &mut array[..(ARRAY_DATA + 8 * count) as usize];
+        require(pointer(items), "invalid managed object")?;
+        self.read(items, 0, array)?;
+        self.class(word64(array), "Unit[]", "Torappu.Battle")?;
+        require(count <= field64(array, ARRAY_LENGTH), "invalid unit count")?;
+        let slots = &array[ARRAY_DATA as usize..];
         let mut text = [0; MAX_KEY * 2];
-        self.local_units(local, battle.side, slots, |unit| {
-            let id = self.ptr(unit, UNIT_ID)?;
-            let Some(key) = self.operator_key(id, &mut text)? else {
+        self.local_units(local, battle.side, slots, |fields| {
+            let Some(key) = self.operator_key(field64(fields, UNIT_ID), &mut text)? else {
                 return Ok(());
             };
-            let tile = self.ptr(unit, ROOT_TILE)?;
+            let tile = field64(fields, ROOT_TILE);
             if tile == 0 {
                 return Ok(());
             }
-            self.object(tile, "Tile", "Torappu.Battle")?;
-            let data = self.ptr(tile, TILE_DATA)?;
-            self.object(data, "TileData", "Torappu")?;
-            let height = word32(&self.bytes::<4>(data, HEIGHT_TYPE)?);
+            let data = field64(
+                &self.fields::<{ TILE_DATA as usize + 8 }>(tile, "Tile", "Torappu.Battle")?,
+                TILE_DATA,
+            );
+            let height = field32(
+                &self.fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
+                HEIGHT_TYPE,
+            );
             require(height <= 8, "invalid tile height")?;
             place(key, data, height);
-            stable(
-                self.ptr(unit, UNIT_ID)? == id
-                    && self.ptr(unit, ROOT_TILE)? == tile
-                    && self.ptr(tile, TILE_DATA)? == data,
-                "unit placement changed",
-            )
+            stable(self.ptr(tile, TILE_DATA)? == data, "unit placement changed")
         })?;
         let mut again = [0; 8 * MAX_UNITS as usize];
         let again = &mut again[..slots.len()];
         self.read(items, ARRAY_DATA, again)?;
+        let header = self.bytes::<{ UNIT_COUNT as usize + 4 }>(characters, 0)?;
         stable(
             again == slots
                 && self.ptr(controller, UNIT_MANAGER)? == manager
                 && self.ptr(manager, CHARACTERS)? == characters
-                && self.ptr(characters, UNIT_ITEMS)? == items
-                && u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?)) == count,
+                && field64(&header, UNIT_ITEMS) == items
+                && u64::from(field32(&header, UNIT_COUNT)) == count,
             "units changed while reading",
         )
     }
@@ -1018,8 +1031,7 @@ impl<M: Memory> Reader<'_, M> {
 
     /// Decode the managed UTF-16 string in place, allocating only for keys kept by statistics.
     fn ascii<'b>(&self, object: u64, extra: &[u8], storage: &'b mut [u8]) -> io::Result<&'b str> {
-        self.object(object, "String", "System")?;
-        let length = word32(&self.bytes::<4>(object, 16)?) as usize;
+        let length = field32(&self.fields::<20>(object, "String", "System")?, 16) as usize;
         require(
             (1..=storage.len() / 2).contains(&length),
             "invalid string length",
@@ -1108,6 +1120,19 @@ impl<M: Memory> Reader<'_, M> {
         self.class(self.ptr(object, 0)?, name, namespace)
     }
 
+    /// A managed object's header and its first `N` bytes of fields in one read.
+    fn fields<const N: usize>(
+        &self,
+        object: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<[u8; N]> {
+        require(pointer(object), "invalid managed object")?;
+        let fields = self.bytes::<N>(object, 0)?;
+        self.class(word64(&fields), name, namespace)?;
+        Ok(fields)
+    }
+
     fn class(&self, class: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(
             self.class_matches(class, name, namespace)?,
@@ -1177,6 +1202,14 @@ fn word32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
 }
 
+fn field64(fields: &[u8], offset: u64) -> u64 {
+    word64(&fields[offset as usize..])
+}
+
+fn field32(fields: &[u8], offset: u64) -> u32 {
+    word32(&fields[offset as usize..])
+}
+
 fn require(condition: bool, reason: &'static str) -> io::Result<()> {
     if condition {
         Ok(())
@@ -1207,6 +1240,7 @@ pub(crate) fn torn(error: &io::Error) -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::BTreeSet;
 
     mod bench;
 
@@ -1239,10 +1273,37 @@ mod tests {
     const VIEW: u64 = 0xc3_000;
     const SEAT: u32 = 3;
 
+    /// The byte at `at` within a read of `bytes` at `address`, if the read covers it. Readers
+    /// may take a field alone or with its neighbours, so races target addresses, not reads.
+    fn byte_at(address: u64, bytes: &mut [u8], at: u64) -> Option<&mut u8> {
+        bytes.get_mut(usize::try_from(at.checked_sub(address)?).ok()?)
+    }
+
+    fn covers(address: u64, bytes: &[u8], at: u64) -> bool {
+        at.checked_sub(address)
+            .is_some_and(|i| i < bytes.len() as u64)
+    }
+
+    /// Overwrites the bytes of `value` at `at` that a read at `address` covers.
+    fn patch(address: u64, bytes: &mut [u8], at: u64, value: &[u8]) {
+        for (i, &byte) in value.iter().enumerate() {
+            if let Some(slot) = byte_at(address, bytes, at + i as u64) {
+                *slot = byte;
+            }
+        }
+    }
+
+    /// A managed allocation is contiguous: fields an object leaves unset read as zero up to
+    /// this size (past `Character`'s last field), so readers may take several fields at once.
+    const OBJECT_SPAN: u64 = 0x600;
+
     #[derive(Default)]
     struct Scene {
         bytes: BTreeMap<u64, u8>,
         name_offset: u64,
+        classes: BTreeSet<u64>,
+        /// Addresses whose header names a registered class.
+        objects: BTreeSet<u64>,
     }
 
     impl Scene {
@@ -1524,6 +1585,9 @@ mod tests {
 
         fn u64(&mut self, address: u64, value: u64) {
             self.put(address, &value.to_le_bytes());
+            if self.classes.contains(&value) {
+                self.objects.insert(address);
+            }
         }
 
         fn u32(&mut self, address: u64, value: u32) {
@@ -1531,6 +1595,7 @@ mod tests {
         }
 
         fn class(&mut self, class: u64, name: &str, namespace: &str) {
+            self.classes.insert(class);
             for (offset, text) in [(16, name), (24, namespace)] {
                 let at = self.name_offset;
                 self.name_offset += 64;
@@ -1557,10 +1622,19 @@ mod tests {
     impl Memory for Scene {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             for (i, byte) in bytes.iter_mut().enumerate() {
-                *byte = *self
-                    .bytes
-                    .get(&(address + i as u64))
-                    .ok_or_else(|| invalid("fixture read outside populated bytes"))?;
+                let at = address + i as u64;
+                *byte = match self.bytes.get(&at) {
+                    Some(&byte) => byte,
+                    None if self
+                        .objects
+                        .range(..=at)
+                        .next_back()
+                        .is_some_and(|start| at - start < OBJECT_SPAN) =>
+                    {
+                        0
+                    }
+                    None => return Err(invalid("fixture read outside populated bytes")),
+                };
             }
             Ok(())
         }
@@ -2361,7 +2435,7 @@ mod tests {
     impl<F: FnOnce()> Memory for DuringPose<'_, F> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if address == VIEW + CAMERA_POSE
+            if covers(address, bytes, VIEW + CAMERA_POSE)
                 && let Some(action) = self.action.take()
             {
                 action();
@@ -2507,10 +2581,10 @@ mod tests {
     impl Memory for AfterPose<'_> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if self.seen.get() && address == self.at {
-                bytes[..4].copy_from_slice(&self.value.to_le_bytes());
+            if self.seen.get() {
+                patch(address, bytes, self.at, &self.value.to_le_bytes());
             }
-            if address == VIEW + CAMERA_POSE {
+            if covers(address, bytes, VIEW + CAMERA_POSE) {
                 self.seen.set(true);
             }
             Ok(())
@@ -2607,8 +2681,8 @@ mod tests {
         impl Memory for MovingCamera<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.0.read(address, bytes)?;
-                if address == VIEW + CAMERA_POSE && self.1.replace(true) {
-                    bytes[0] ^= 1;
+                if covers(address, bytes, VIEW + CAMERA_POSE) && self.1.replace(true) {
+                    *byte_at(address, bytes, VIEW + CAMERA_POSE).unwrap() ^= 1;
                 }
                 Ok(())
             }
@@ -2655,10 +2729,10 @@ mod tests {
     impl<M: Memory> Memory for Moving<'_, M> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if address == ITEMS + ARRAY_DATA {
+            if covers(address, bytes, ITEMS + ARRAY_DATA) {
                 self.reads.set(self.reads.get() + 1);
                 if self.reads.get() == 2 {
-                    bytes[8] ^= 8;
+                    *byte_at(address, bytes, ITEMS + ARRAY_DATA + 8).unwrap() ^= 8;
                 }
             }
             Ok(())
@@ -2701,11 +2775,11 @@ mod tests {
         impl Memory for Switch {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == CTRL + LEVEL_ID {
+                if covers(address, bytes, CTRL + LEVEL_ID) {
                     self.placing.set(true);
                 }
-                if address == OBSERVER + 0x18 && self.placing.get() {
-                    bytes[4] = 2;
+                if self.placing.get() {
+                    patch(address, bytes, OBSERVER + 0x1c, &[2]);
                 }
                 Ok(())
             }
@@ -2839,14 +2913,14 @@ mod tests {
         impl Memory for Racing<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == VALUES {
+                if covers(address, bytes, VALUES) {
                     self.after_damage.set(true);
                 }
-                if address == self.change && self.after_damage.get() {
-                    if address == OBSERVER + 0x18 {
-                        bytes[4] = 2;
-                    } else {
-                        bytes[0] ^= 1;
+                if self.after_damage.get() {
+                    if self.change == OBSERVER + 0x18 {
+                        patch(address, bytes, OBSERVER + 0x1c, &[2]);
+                    } else if let Some(byte) = byte_at(address, bytes, self.change) {
+                        *byte ^= 1;
                     }
                 }
                 Ok(())
@@ -2896,11 +2970,11 @@ mod tests {
         impl Memory for Concurrent<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == self.trigger {
+                if covers(address, bytes, self.trigger) {
                     self.seen.set(true);
                 }
-                if address == self.at && self.seen.get() {
-                    bytes[self.index] = self.value;
+                if self.seen.get() {
+                    patch(address, bytes, self.at + self.index as u64, &[self.value]);
                 }
                 Ok(())
             }

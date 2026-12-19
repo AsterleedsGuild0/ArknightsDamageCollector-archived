@@ -1,8 +1,8 @@
 //! Garrison Protocol state and ownership, Windows PC 2.8.01. The controller's side is
 //! assigned from a map area, not from the local player's seat.
 use super::{
-    ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, Reader, UNIT_SIDE, invalid, pointer,
-    require, stable, word32, word64,
+    ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, ROOT_TILE, Reader, UNIT_ID, UNIT_SIDE,
+    field32, field64, invalid, pointer, require, stable, word32, word64,
 };
 use crate::protocol::Phase;
 use std::io;
@@ -36,6 +36,9 @@ const CHESS_SIDE: u64 = 0x40;
 const CARD_UID: u64 = 0x44;
 const CHARACTER: u64 = 0x50;
 const CHARACTER_CARD: u64 = 0x548;
+/// `ChessInst` and `Character` up to their last field read here, each taken in one read.
+const CHESS_FIELDS: usize = CHARACTER as usize + 8;
+pub(super) const UNIT_FIELDS: usize = CHARACTER_CARD as usize + 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -318,48 +321,70 @@ impl<M: Memory> Reader<'_, M> {
 
     /// A stale card can still point at a character. Require the live slot, owning seat,
     /// card key and both directions of the card/character association to agree.
+    /// `place` receives the character's fields, which stay unchanged until it returns.
     pub(super) fn local_units(
         &self,
         local: &Local,
         side: u32,
         slots: &[u8],
-        mut place: impl FnMut(u64) -> io::Result<()>,
+        mut place: impl FnMut(&[u8; UNIT_FIELDS]) -> io::Result<()>,
     ) -> io::Result<()> {
         let center = local.id.center;
         let indexer = self.child(center, INDEXER, "AutoChessDataIndexer", DATA)?;
         let cards = self.child(indexer, CARDS, "ListDict`2", "Torappu")?;
         let list = self.pair_list(cards, MAX_UNITS as usize)?;
-        for i in 0..list.count as u64 {
-            let offset = ARRAY_DATA + 16 * i;
-            let row = self.bytes::<16>(list.items, offset)?;
+        let mut rows = vec![0; 16 * list.count];
+        if !rows.is_empty() {
+            self.read(list.items, ARRAY_DATA, &mut rows)?;
+        }
+        // The fields that bind a card to its seat, side and character.
+        let card_binding = |chess: &[u8; CHESS_FIELDS]| {
+            (
+                word64(chess),
+                field32(chess, PLAYER_INDEX),
+                field64(chess, CHESS_SIDE),
+                field64(chess, CHARACTER),
+            )
+        };
+        let unit_binding = |unit: &[u8; UNIT_FIELDS]| {
+            (
+                word64(unit),
+                field32(unit, UNIT_SIDE),
+                field64(unit, UNIT_ID),
+                field64(unit, ROOT_TILE),
+                field32(unit, CHARACTER_CARD),
+            )
+        };
+        for row in rows.chunks_exact(16) {
             let chess = word64(&row[8..]);
-            self.object(chess, "ChessInst", AUTO)?;
-            if self.number(chess, PLAYER_INDEX)? != local.id.seat {
+            let card_fields = self.fields::<CHESS_FIELDS>(chess, "ChessInst", AUTO)?;
+            if field32(&card_fields, PLAYER_INDEX) != local.id.seat {
                 continue;
             }
-            let unit = self.ptr(chess, CHARACTER)?;
+            let unit = field64(&card_fields, CHARACTER);
             if unit == 0 || !slots.chunks_exact(8).any(|p| word64(p) == unit) {
                 continue;
             }
-            self.object(unit, "Character", "Torappu.Battle")?;
-            let card = word32(&row);
-            let linked = || -> io::Result<bool> {
-                Ok(self.number(chess, CARD_UID)? == card
-                    && self.number(unit, CHARACTER_CARD)? == card
-                    && self.number(chess, CHESS_SIDE)? == side
-                    && self.number(unit, UNIT_SIDE)? == side)
-            };
-            if !linked()? {
+            let unit_fields = self.fields::<UNIT_FIELDS>(unit, "Character", "Torappu.Battle")?;
+            let card = word32(row);
+            if field32(&card_fields, CARD_UID) != card
+                || field32(&unit_fields, CHARACTER_CARD) != card
+                || field32(&card_fields, CHESS_SIDE) != side
+                || field32(&unit_fields, UNIT_SIDE) != side
+            {
                 continue;
             }
-            place(unit)?;
+            place(&unit_fields)?;
             stable(
-                self.bytes::<16>(list.items, offset)? == row
-                    && self.number(chess, PLAYER_INDEX)? == local.id.seat
-                    && self.ptr(chess, CHARACTER)? == unit
-                    && linked()?,
+                card_binding(&self.bytes(chess, 0)?) == card_binding(&card_fields)
+                    && unit_binding(&self.bytes(unit, 0)?) == unit_binding(&unit_fields),
                 "deployment changed",
             )?;
+        }
+        if !rows.is_empty() {
+            let mut again = vec![0; rows.len()];
+            self.read(list.items, ARRAY_DATA, &mut again)?;
+            stable(again == rows, "deployment changed")?;
         }
         self.same_list(cards, &list)?;
         require(
