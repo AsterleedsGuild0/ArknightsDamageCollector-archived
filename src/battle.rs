@@ -810,10 +810,11 @@ impl<M: Memory> Reader<'_, M> {
         }
         require(pointer(controller), "invalid controller")?;
         let fields = self.bytes::<CONTROLLER_FIELDS>(controller, 0)?;
-        require(
-            word64(&fields) == class,
-            "controller class differs from root",
-        )?;
+        // While the battle scene is replaced between rounds, the slot keeps pointing for about a
+        // second at memory that no longer holds a controller: there is no battle to read yet.
+        if word64(&fields) != class {
+            return Ok(None);
+        }
         let mode = field64(&fields, GAME_MODE);
         if mode == 0 {
             return Ok(None);
@@ -2017,6 +2018,12 @@ mod tests {
         ));
         scene.u64(ROOT, 0x11_000);
         scene.u64(0x13_000, 0);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE).unwrap(),
+            Snapshot::Waiting
+        ));
+        // The slot still names a replaced controller's memory, now holding another object.
+        scene.u64(0x13_000, LOG);
         assert!(matches!(
             decoder.sample(&scene, IMAGE).unwrap(),
             Snapshot::Waiting
