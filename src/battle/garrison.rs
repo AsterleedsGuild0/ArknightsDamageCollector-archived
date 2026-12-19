@@ -2,7 +2,7 @@
 //! assigned from a map area, not from the local player's seat.
 use super::{
     ARRAY_DATA, ARRAY_LENGTH, Battle, MAX_UNITS, Memory, ROOT_TILE, Reader, Record, UNIT_ID,
-    UNIT_SIDE, field32, field64, invalid, pointer, require, stable, word32, word64,
+    UNIT_SIDE, field32, field64, invalid, pointer, require, word32, word64,
 };
 use crate::protocol::Phase;
 use std::io;
@@ -134,10 +134,12 @@ impl<M: Memory> Reader<'_, M> {
 
     /// Both dictionaries have 24-byte entries: hash, next, padded key and object reference.
     /// Negative hashes mark free slots. Do not follow values belonging to other seats.
+    /// The head and the matching entry join `held`.
     fn dictionary_value(
         &self,
         dict: u64,
         limit: u32,
+        held: &mut Vec<Record>,
         mut matches: impl FnMut(u32, u64) -> io::Result<bool>,
     ) -> io::Result<Option<u64>> {
         self.object(dict, "Dictionary`2", "System.Collections.Generic")?;
@@ -159,19 +161,27 @@ impl<M: Memory> Reader<'_, M> {
             let row = self.bytes::<24>(entries, offset)?;
             let value = word64(&row[16..]);
             if word32(&row) as i32 >= 0 && matches(word32(&row[8..]), value)? {
-                stable(
-                    self.bytes::<24>(entries, offset)? == row,
-                    "dictionary entry changed",
-                )?;
+                held.push(Record {
+                    address: entries + offset,
+                    bytes: row.to_vec(),
+                });
                 found = Some(value);
                 break;
             }
         }
-        stable(self.bytes::<24>(dict, 0x18)? == head, "dictionary changed")?;
+        held.push(Record {
+            address: dict + 0x18,
+            bytes: head.to_vec(),
+        });
         Ok(found)
     }
 
-    fn local_finished(&self, center: u64, seat: u32) -> io::Result<Option<(u64, u64, u64, bool)>> {
+    fn local_finished(
+        &self,
+        center: u64,
+        seat: u32,
+        held: &mut Vec<Record>,
+    ) -> io::Result<Option<(u64, u64, u64, bool)>> {
         // m_roundStatus follows the viewed player. Look up our own ordinary round instead.
         let status = self.child(
             center,
@@ -180,7 +190,7 @@ impl<M: Memory> Reader<'_, M> {
             AUTO,
         )?;
         let rounds = self.ptr(status, SELF_ROUNDS)?;
-        let Some(round) = self.dictionary_value(rounds, 16, |key, _| Ok(key == seat))? else {
+        let Some(round) = self.dictionary_value(rounds, 16, held, |key, _| Ok(key == seat))? else {
             return Ok(None);
         };
         self.object(round, "SelfBattleRoundStatus", "")?;
@@ -189,7 +199,14 @@ impl<M: Memory> Reader<'_, M> {
 
     /// The logger filters by side, then aggregates by operator key. If two seats share
     /// that side the rows cannot be attributed, even when the view is local.
-    fn owns_side(&self, players: u64, seat: u32, kind: Kind, side: u32) -> io::Result<bool> {
+    fn owns_side(
+        &self,
+        players: u64,
+        seat: u32,
+        kind: Kind,
+        side: u32,
+        held: &mut Vec<Record>,
+    ) -> io::Result<bool> {
         let (list, pairs) = self.pair_list(players, 16, 8)?;
         let mut local = None;
         let mut shared = false;
@@ -203,15 +220,17 @@ impl<M: Memory> Reader<'_, M> {
                 shared = true;
             }
         }
-        self.same_list(players, &list)?;
+        list.hold(players, &[], held);
         Ok(!shared && local == Some(side))
     }
 
-    pub(super) fn phase(&self, battle: &Battle) -> io::Result<View> {
+    /// The collections the view was read through join `held`, to be compared again once the
+    /// view is no longer relied on: a changed collection makes the derivation a torn read.
+    pub(super) fn phase(&self, battle: &Battle, held: &mut Vec<Record>) -> io::Result<View> {
         let host = self.child(battle.identity.controller, HOST, "SingletonHost", "")?;
         let store = self.ptr(host, STORE)?;
         let manager = self
-            .dictionary_value(store, 96, |_, value| {
+            .dictionary_value(store, 96, held, |_, value| {
                 require(pointer(value), "invalid singleton")?;
                 self.class_matches(self.ptr(value, 0)?, "AutoChessGameManager", AUTO)
             })?
@@ -283,7 +302,7 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(View::Finished(id));
         }
         let finish = match kind {
-            Kind::Normal => self.local_finished(center, seat)?,
+            Kind::Normal => self.local_finished(center, seat, held)?,
             Kind::Help | Kind::Boss => None,
         };
         let ended = shared_end || finish.is_some_and(|(_, _, _, done)| done);
@@ -299,7 +318,7 @@ impl<M: Memory> Reader<'_, M> {
         }
         let areas = self.child(manager, MAP_AREAS, "AutoChessMapAreaManager", AUTO)?;
         let players = self.ptr(areas, PLAYER_AREAS)?;
-        if !self.owns_side(players, seat, kind, battle.side)? {
+        if !self.owns_side(players, seat, kind, battle.side, held)? {
             return Ok(unassigned());
         }
         Ok(View::Local(Local {

@@ -407,23 +407,32 @@ impl Decoder {
             return Ok(Snapshot::Waiting);
         };
         let from = session.log.borrow().len();
-        let view = first.phase(&battle)?;
+        let mut collections = Vec::new();
+        let view = first.deferring(&mut collections, COLLECTIONS_CHANGED, |held| {
+            first.phase(&battle, held)
+        })?;
         let viewed = session.records(from);
         let identity = battle.held();
         let trace = Trace(spans(viewed.iter()));
         let identity_trace = Trace(spans(identity.iter()));
+        let collections = Trace(spans(collections.iter()));
         // A recheck compares the battle's identity, the bytes the view was derived from and,
         // for counters, their source in one joined pass. Unchanged, they hold what the exact
-        // checks verify; only a change takes those, in order. The view is a function of its
-        // bytes, so only changed bytes need the full derivation, which may still find the same
-        // view. Then the clock tells a forward tick (`Ok(false)`) from a rewind.
+        // checks verify; only a change takes those, in order. A collection the view was read
+        // through that changed makes it a torn read. The view is a function of its bytes, so
+        // only changed bytes need the full derivation, which may still find the same view.
+        // Then the clock tells a forward tick (`Ok(false)`) from a rewind.
         let check = |joined: &Trace, source: Option<&Trace>| {
             if !reader.unchanged(joined)? {
+                stable(reader.unchanged(&collections)?, COLLECTIONS_CHANGED)?;
                 if let Some(source) = source {
                     require(reader.unchanged(source)?, "counter source changed")?;
                 }
                 if !reader.unchanged(&trace)? {
-                    require(reader.phase(&battle)? == view, "garrison view changed")?;
+                    let again = reader.holding(&mut Vec::new(), COLLECTIONS_CHANGED, |held| {
+                        reader.phase(&battle, held)
+                    })?;
+                    require(again == view, "garrison view changed")?;
                 }
                 require(
                     reader.unchanged(&identity_trace)?,
@@ -646,6 +655,8 @@ impl Decoder {
         })
     }
 }
+
+const COLLECTIONS_CHANGED: &str = "garrison collections changed while reading";
 
 /// The controller's references, read with its identity. Rechecks read them again.
 struct ControllerRefs {
@@ -957,11 +968,7 @@ impl<M: Memory> Reader<'_, M> {
         if let Some(&value) = self.classes.links.lock().unwrap().get(&slot) {
             return Ok(value);
         }
-        let value = Reader {
-            session: None,
-            ..*self
-        }
-        .ptr(base, offset)?;
+        let value = self.raw().ptr(base, offset)?;
         if value != 0 && value != LAZY_ROOT {
             self.classes.links.lock().unwrap().insert(slot, value);
         }
@@ -1028,29 +1035,47 @@ impl<M: Memory> Reader<'_, M> {
         })
     }
 
-    /// Runs a derivation that defers its stability checks into `held`, then compares every held
-    /// read again at once: reads within 4 KiB of each other take one read, always from memory.
-    /// A derivation error after a held read changed is a torn read, which the change explains.
-    fn holding<T>(
+    /// Runs a derivation that defers its stability checks into `held`. A derivation error after
+    /// a held read changed is a torn read, which the change explains; otherwise the caller
+    /// compares `held` again once it no longer relies on the derivation.
+    fn deferring<T>(
         &self,
         held: &mut Vec<Record>,
         reason: &'static str,
         derive: impl FnOnce(&mut Vec<Record>) -> io::Result<T>,
     ) -> io::Result<T> {
         let result = derive(held);
-        let raw = Reader {
+        // The derivation's own error stands if the comparison cannot be made.
+        let changed =
+            matches!(&result, Err(error) if !torn(error)) && !self.still(held).unwrap_or(true);
+        stable(!changed, reason)?;
+        result
+    }
+
+    /// `deferring`, then compares every held read again at once.
+    fn holding<T>(
+        &self,
+        held: &mut Vec<Record>,
+        reason: &'static str,
+        derive: impl FnOnce(&mut Vec<Record>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let value = self.deferring(held, reason, derive)?;
+        stable(self.still(held)?, reason)?;
+        Ok(value)
+    }
+
+    /// Whether every held read still returns its bytes: reads within 4 KiB of each other take
+    /// one read, always from memory.
+    fn still(&self, held: &[Record]) -> io::Result<bool> {
+        self.raw().unchanged(&Trace(spans(held.iter())))
+    }
+
+    /// This reader outside any session: reads go to memory and are not logged.
+    fn raw(&self) -> Self {
+        Reader {
             session: None,
             ..*self
-        };
-        let trace = Trace(spans(held.iter()));
-        let still = match &result {
-            Err(error) if torn(error) => return result,
-            // The derivation's own error stands if the comparison cannot be made.
-            Err(_) => raw.unchanged(&trace).unwrap_or(true),
-            Ok(_) => raw.unchanged(&trace)?,
-        };
-        stable(still, reason)?;
-        result
+        }
     }
 
     /// Whether every recorded read still returns its bytes.
@@ -1486,15 +1511,6 @@ impl<M: Memory> Reader<'_, M> {
         Ok((list, rows))
     }
 
-    /// The head names the same backing array, whose length cannot change, and every
-    /// modification through the list bumps the version it holds.
-    fn same_list(&self, object: u64, list: &List) -> io::Result<()> {
-        stable(
-            self.bytes::<16>(object, LIST_HEAD)? == list.head,
-            "list changed while reading",
-        )
-    }
-
     fn object(&self, object: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(pointer(object), "invalid managed object")?;
         self.class(self.ptr(object, 0)?, name, namespace)
@@ -1532,10 +1548,7 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(matches);
         }
         // Immutable metadata: neither served from nor recorded in a session.
-        let raw = Reader {
-            session: None,
-            ..*self
-        };
+        let raw = self.raw();
         let names = raw.bytes::<16>(class, 16)?;
         let mut matches = true;
         for (address, expected) in [(word64(&names), name), (word64(&names[8..]), namespace)] {
