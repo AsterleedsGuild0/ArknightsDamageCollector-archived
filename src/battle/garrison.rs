@@ -134,14 +134,16 @@ impl<M: Memory> Reader<'_, M> {
 
     /// Both dictionaries have 24-byte entries: hash, next, padded key and object reference.
     /// Negative hashes mark free slots. Do not follow values belonging to other seats.
-    /// The head and the matching entry join `held`.
+    /// `first` is a slot to try before scanning from the start. Returns the matching value and
+    /// its slot; the head and the matching entry join `held`.
     fn dictionary_value(
         &self,
         dict: u64,
         limit: u32,
+        first: Option<u64>,
         held: &mut Vec<Record>,
         mut matches: impl FnMut(u32, u64) -> io::Result<bool>,
-    ) -> io::Result<Option<u64>> {
+    ) -> io::Result<Option<(u64, u64)>> {
         self.object(dict, "Dictionary`2", "System.Collections.Generic")?;
         let head = self.bytes::<24>(dict, 0x18)?;
         let entries = word64(&head);
@@ -155,8 +157,13 @@ impl<M: Memory> Reader<'_, M> {
             u64::from(count) <= self.ptr(entries, ARRAY_LENGTH)?,
             "short dictionary array",
         )?;
+        let count = u64::from(count);
         let mut found = None;
-        for i in 0..u64::from(count) {
+        for i in first
+            .filter(|&slot| slot < count)
+            .into_iter()
+            .chain(0..count)
+        {
             let offset = ARRAY_DATA + 24 * i;
             let row = self.bytes::<24>(entries, offset)?;
             let value = word64(&row[16..]);
@@ -165,7 +172,7 @@ impl<M: Memory> Reader<'_, M> {
                     address: entries + offset,
                     bytes: row.to_vec(),
                 });
-                found = Some(value);
+                found = Some((value, i));
                 break;
             }
         }
@@ -190,7 +197,9 @@ impl<M: Memory> Reader<'_, M> {
             AUTO,
         )?;
         let rounds = self.ptr(status, SELF_ROUNDS)?;
-        let Some(round) = self.dictionary_value(rounds, 16, held, |key, _| Ok(key == seat))? else {
+        let Some((round, _)) =
+            self.dictionary_value(rounds, 16, None, held, |key, _| Ok(key == seat))?
+        else {
             return Ok(None);
         };
         self.object(round, "SelfBattleRoundStatus", "")?;
@@ -229,12 +238,19 @@ impl<M: Memory> Reader<'_, M> {
     pub(super) fn phase(&self, battle: &Battle, held: &mut Vec<Record>) -> io::Result<View> {
         let host = self.child(battle.identity.controller, HOST, "SingletonHost", "")?;
         let store = self.ptr(host, STORE)?;
-        let manager = self
-            .dictionary_value(store, 96, held, |_, value| {
+        // Only one garrison manager exists: trying the slot it held in the previous sample
+        // first finds the same value as a scan from the start, without reading the classes of
+        // the singletons before it.
+        let hint = self.session.and_then(|session| session.manager_slot.get());
+        let (manager, slot) = self
+            .dictionary_value(store, 96, hint, held, |_, value| {
                 require(pointer(value), "invalid singleton")?;
                 self.class_matches(self.ptr(value, 0)?, "AutoChessGameManager", AUTO)
             })?
             .ok_or_else(|| invalid("missing garrison manager"))?;
+        if let Some(session) = self.session {
+            session.manager_slot.set(Some(slot));
+        }
         let status = self.child(manager, GAME_STATUS, "AutoChessGameStatus", AUTO)?;
         let model = self.child(status, STATE_MODEL, "AutoChessGameStateModel", "")?;
         let machine = self.child(model, MACHINE, "AutoChessGameStateMachine", "")?;

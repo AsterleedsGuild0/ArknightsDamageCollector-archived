@@ -267,6 +267,8 @@ pub(crate) struct Decoder {
     classes: Arc<Classes>,
     /// The objects the previous sample read, fetched first by the next.
     plan: Vec<(u64, usize)>,
+    /// The singleton store slot that held the garrison manager in the previous sample.
+    manager_slot: Option<u64>,
 }
 
 impl Decoder {
@@ -295,11 +297,12 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let session = Session::fetch(memory, &self.plan);
+        let session = Session::fetch(memory, &self.plan, self.manager_slot);
         let result = match self.read(memory, &session, image, inline_camera, &mut verified) {
             Err(error) if torn(&error) => Ok(Snapshot::Skipped),
             result => result,
         };
+        self.manager_slot = session.manager_slot.get();
         self.plan = session.plan();
         // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
         if !matches!(result, Ok(Snapshot::Skipped)) {
@@ -847,10 +850,12 @@ struct Fetched {
 struct Session {
     fetched: std::cell::RefCell<Vec<Fetched>>,
     log: std::cell::RefCell<Vec<Record>>,
+    /// The singleton store slot to look for the garrison manager first, then where it was.
+    manager_slot: std::cell::Cell<Option<u64>>,
 }
 
 impl Session {
-    fn fetch(memory: &impl Memory, plan: &[(u64, usize)]) -> Self {
+    fn fetch(memory: &impl Memory, plan: &[(u64, usize)], manager_slot: Option<u64>) -> Self {
         let fetched = plan
             .iter()
             .filter_map(|&(start, len)| {
@@ -866,6 +871,7 @@ impl Session {
         Self {
             fetched: std::cell::RefCell::new(fetched),
             log: Default::default(),
+            manager_slot: std::cell::Cell::new(manager_slot),
         }
     }
 
@@ -3569,6 +3575,33 @@ mod tests {
                 // Unchanged counters leave the key malformed.
                 assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidData));
             }
+        }
+    }
+
+    #[test]
+    fn the_garrison_manager_is_found_wherever_it_moves_in_the_singleton_store() {
+        const OTHER_SINGLETON: u64 = 0x6e_000;
+        // Holds the manager's class but lies past the store's count: never a candidate.
+        const STALE_MANAGER: u64 = 0x6d_000;
+        let mut scene = Scene::new();
+        scene.class(0x6f_000, "OtherSingleton", "Torappu");
+        scene.u64(OTHER_SINGLETON, 0x6f_000);
+        scene.u64(STALE_MANAGER, 0x73_000 + 0x20_000);
+        scene.u64(0x72_000 + ARRAY_LENGTH, 2);
+        let mut decoder = Decoder::default();
+        for (rows, count) in [
+            ([OTHER_SINGLETON, 0x73_000], 2),
+            ([0x73_000, OTHER_SINGLETON], 2),
+            ([OTHER_SINGLETON, 0x73_000], 2),
+            ([0x73_000, STALE_MANAGER], 1),
+        ] {
+            scene.u32(0x71_000 + 0x20, count);
+            for (slot, value) in rows.into_iter().enumerate() {
+                let row = 0x72_000 + ARRAY_DATA + 24 * slot as u64;
+                scene.put(row, &[0; 24]);
+                scene.u64(row + 16, value);
+            }
+            live(&mut decoder, &scene);
         }
     }
 
