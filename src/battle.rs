@@ -92,6 +92,9 @@ pub(crate) enum Snapshot {
     Live(Frame),
     /// Counters were valid, but the local view was lost during the later placement read.
     Interrupted(Frame),
+    /// Only the battle clock moved during the read, so the values need not share one tick.
+    /// Nothing was observed or invalidated: drop the read like a missed poll.
+    Skipped,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,7 +298,10 @@ impl Decoder {
     ) -> io::Result<Snapshot> {
         let mut verified = None;
         let result = self.read(memory, image, inline_camera, &mut verified);
-        self.update_target(verified);
+        // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
+        if !matches!(result, Ok(Snapshot::Skipped)) {
+            self.update_target(verified);
+        }
         if result.is_err() {
             self.interrupted = true;
         }
@@ -376,14 +382,16 @@ impl Decoder {
             return Ok(Snapshot::Waiting);
         };
         let view = reader.phase(&battle)?;
+        // Ok(false) is a forward tick only: under Wine a read routinely spans one.
         let same_tick = || {
             require(reader.phase(&battle)? == view, "garrison view changed")?;
             reader.same_tick(&battle)
         };
-        let recheck_view = || require(same_tick()?, "battle clock advanced");
         let (id, ended) = match &view {
             View::State(phase) => {
-                recheck_view()?;
+                if !same_tick()? {
+                    return Ok(Snapshot::Skipped);
+                }
                 match phase {
                     Phase::Settling => return Ok(self.settle(&battle, None)),
                     Phase::Paused => {}
@@ -393,7 +401,9 @@ impl Decoder {
                 return Ok(Snapshot::State(*phase));
             }
             View::Suspended(phase, id) => {
-                recheck_view()?;
+                if !same_tick()? {
+                    return Ok(Snapshot::Skipped);
+                }
                 self.interrupt(&battle, Some(*id));
                 return Ok(Snapshot::State(*phase));
             }
@@ -411,11 +421,15 @@ impl Decoder {
         });
         // Completion cannot seed a group from a stale table, nor reopen a finished one.
         if ended && previous.is_none() {
-            recheck_view()?;
+            if !same_tick()? {
+                return Ok(Snapshot::Skipped);
+            }
             return Ok(self.settle(&battle, Some(id)));
         }
         if !ended && previous.is_some_and(|last| last.ended) {
-            recheck_view()?;
+            if !same_tick()? {
+                return Ok(Snapshot::Skipped);
+            }
             return Ok(Snapshot::State(Phase::Settling));
         }
 
@@ -441,7 +455,9 @@ impl Decoder {
             }
             _ => BTreeMap::new(),
         };
-        require(recheck()?, "battle clock advanced")?;
+        if !recheck()? {
+            return Ok(Snapshot::Skipped);
+        }
         if ended && operators.is_empty() {
             // Carry the original quality, but a later correction spans the lost side.
             if matches!(view, View::Finished(_)) {
@@ -2853,7 +2869,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_clock_or_object_changes_during_counter_read() {
+    fn rejects_object_changes_during_counter_read() {
         struct Racing<'a> {
             scene: &'a Scene,
             change: u64,
@@ -2879,7 +2895,6 @@ mod tests {
         let mut decoder = Decoder::default();
         let initial = live(&mut decoder, &scene).round_marker;
         for change in [
-            CLOCK_AT,
             CTRL + LOGGER,
             LOG + STATS,
             0x16_000 + ROWS,
@@ -2904,6 +2919,69 @@ mod tests {
             assert!(live(&mut decoder, &scene).estimated);
             assert_eq!(live(&mut decoder, &scene).round_marker, initial);
         }
+    }
+
+    #[test]
+    fn a_forward_tick_during_a_read_skips_it_without_interrupting_the_round() {
+        /// Every clock read after `trigger` returns `frame`.
+        struct Ticking<'a> {
+            scene: &'a Scene,
+            trigger: u64,
+            frame: u32,
+            seen: Cell<bool>,
+        }
+        impl Memory for Ticking<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if address == self.trigger {
+                    self.seen.set(true);
+                }
+                if address == CLOCK_AT && self.seen.get() {
+                    bytes[..4].copy_from_slice(&self.frame.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+        fn tick(scene: &Scene, trigger: u64, frame: u32) -> Ticking<'_> {
+            Ticking {
+                scene,
+                trigger,
+                frame,
+                seen: Cell::new(false),
+            }
+        }
+
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let initial = live(&mut decoder, &scene).round_marker;
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let target = stats_target(&mut decoder, &scene);
+        let skipped = decoder.sample_stats(&tick(&scene, VALUES, 61), IMAGE);
+        assert!(matches!(skipped, Ok(Snapshot::Skipped)));
+        assert_eq!(crate::worker::classify(skipped).unwrap().count(), 0);
+        assert!(Arc::ptr_eq(&decoder.camera_target().unwrap(), &target));
+        let frame = live(&mut decoder, &scene);
+        assert!(!frame.estimated);
+        assert_eq!(frame.round_marker, initial);
+        // A rewind is still a discontinuity.
+        assert!(matches!(
+            decoder.sample_stats(&tick(&scene, VALUES, 59), IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+        assert!(decoder.camera_target().is_none());
+        assert!(live(&mut decoder, &scene).estimated);
+
+        // A status-only poll is not a failed read either.
+        scene.phase(2, 0);
+        assert!(matches!(
+            decoder.sample(&tick(&scene, MACHINE + 0x5c, 61), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Preparing))
+        ));
     }
 
     #[test]
