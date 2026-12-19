@@ -807,7 +807,8 @@ struct Span {
 }
 
 /// A span this short touches at most two pages, the first holding its first read and the last
-/// its last one, so reading the bytes between reads never touches an unmapped page.
+/// its last one, so reading the bytes between reads never touches an unmapped page. Reads that
+/// touch or overlap leave no bytes between them and join at any length.
 const SPAN_LIMIT: u64 = 4096;
 
 fn spans<'r>(records: impl Iterator<Item = &'r Record>) -> Vec<Span> {
@@ -818,7 +819,10 @@ fn spans<'r>(records: impl Iterator<Item = &'r Record>) -> Vec<Span> {
         let start = record.address;
         let end = start + record.bytes.len() as u64;
         match spans.last_mut() {
-            Some(span) if end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT => {
+            Some(span)
+                if start <= span.start + span.len as u64
+                    || end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT =>
+            {
                 span.len = span.len.max((end - span.start) as usize);
                 span.parts
                     .push(((start - span.start) as usize, record.bytes.clone()));
