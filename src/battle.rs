@@ -867,20 +867,23 @@ impl<M: Memory> Reader<'_, M> {
         if logger == 0 {
             return Ok(None);
         }
-        self.object(logger, "BattleLogger", "Torappu.Battle")?;
+        let fields =
+            self.fields::<{ STATS as usize + 8 }>(logger, "BattleLogger", "Torappu.Battle")?;
         require(
-            self.ptr(logger, OWNER)? == controller,
+            field64(&fields, OWNER) == controller,
             "battle logger has a different owner",
         )?;
-        let stats = self.ptr(logger, STATS)?;
+        let stats = field64(&fields, STATS);
         if stats == 0 {
             return Ok(None);
         }
-        self.object(stats, "BattleStats", "")?;
         Ok(Some(CounterSource {
             logger,
             stats,
-            rows: self.ptr(stats, ROWS)?,
+            rows: field64(
+                &self.fields::<{ ROWS as usize + 8 }>(stats, "BattleStats", "")?,
+                ROWS,
+            ),
         }))
     }
 
@@ -1081,7 +1084,8 @@ impl<M: Memory> Reader<'_, M> {
                 "map changed while reading",
             )
         };
-        check_source()?;
+        // The source is checked after the layout: an unchanged source names the arrays just
+        // compared, which `board` read from the same source.
         // The same arrays can acquire different indices or tile references in place.
         // Compare the bytes used for placement, without reconstructing or retaining a grid.
         let mut layout = DefaultHasher::new();

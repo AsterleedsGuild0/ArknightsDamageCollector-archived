@@ -311,9 +311,14 @@ impl<M: Memory> Reader<'_, M> {
     /// Whether the observer and the garrison state machine still show what verified `local`.
     /// Cheap enough for every camera read; statistics polls verify ownership itself.
     pub(super) fn same_view(&self, local: &Local) -> io::Result<bool> {
-        Ok(self.ptr(local.machine, CURRENT_STATE)? == local.state
-            && self.number(local.machine, STATE_ID)? == self.number(local.state, STATE)?
-            && self.number(local.state, SUB_STATE)? == local.sub
+        let machine =
+            self.bytes::<{ (CURRENT_STATE - STATE_ID) as usize + 8 }>(local.machine, STATE_ID)?;
+        if field64(&machine, CURRENT_STATE - STATE_ID) != local.state {
+            return Ok(false);
+        }
+        let state = self.bytes::<{ (SUB_STATE - STATE) as usize + 4 }>(local.state, STATE)?;
+        Ok(word32(&machine) == word32(&state)
+            && field32(&state, SUB_STATE - STATE) == local.sub
             && self.ptr(local.id.center, OBSERVER)? == local.observer
             && self.bytes::<16>(local.observer, OBSERVER_INDICES)? == local.indices)
     }
