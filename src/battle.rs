@@ -2,7 +2,7 @@ mod garrison;
 
 use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase, board_key};
 use garrison::{Engagement, Local, View};
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
@@ -99,10 +99,10 @@ pub(crate) enum Snapshot {
     Skipped,
 }
 
-/// IL2CPP classes live as long as the process and never change their names. A verified
-/// class pointer lets later objects of that class cost one read instead of four.
+/// IL2CPP classes live as long as the process and never change their names. Whether a class
+/// pointer has a name is checked once; later objects of that class cost one read, not four.
 #[derive(Default)]
-struct Classes(Mutex<HashSet<(u64, &'static str, &'static str)>>);
+struct Classes(Mutex<HashMap<(u64, &'static str, &'static str), bool>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Identity {
@@ -177,6 +177,7 @@ impl CameraTarget {
         let reader = Reader {
             memory,
             classes: &self.classes,
+            session: None,
         };
         let battle = reader
             .battle(root)?
@@ -254,6 +255,8 @@ pub(crate) struct Decoder {
     // While no target is active, retain the last verified (round, frame, time).
     detached_clock: Option<(u64, u32, i64)>,
     classes: Arc<Classes>,
+    /// The objects the previous sample read, fetched first by the next.
+    plan: Vec<(u64, usize)>,
 }
 
 impl Decoder {
@@ -282,10 +285,12 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let result = match self.read(memory, image, inline_camera, &mut verified) {
+        let session = Session::fetch(memory, &self.plan);
+        let result = match self.read(memory, &session, image, inline_camera, &mut verified) {
             Err(error) if torn(&error) => Ok(Snapshot::Skipped),
             result => result,
         };
+        self.plan = session.plan();
         // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
         if !matches!(result, Ok(Snapshot::Skipped)) {
             self.update_target(verified);
@@ -361,25 +366,29 @@ impl Decoder {
     fn read(
         &mut self,
         memory: &impl Memory,
+        session: &Session,
         image: Image,
         inline_camera: bool,
         verified: &mut Option<(CameraScope, u32, i64)>,
     ) -> io::Result<Snapshot> {
+        // First reads may be served by the session; rechecks always read memory.
+        let first = Reader {
+            memory,
+            classes: &self.classes,
+            session: Some(session),
+        };
         let reader = Reader {
             memory,
             classes: &self.classes,
+            session: None,
         };
-        let Some(battle) = reader.battle(image.battle_root()?)? else {
+        let Some(battle) = first.battle(image.battle_root()?)? else {
             self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
-        let recording = Recording::new(memory);
-        let view = Reader {
-            memory: &recording,
-            classes: &self.classes,
-        }
-        .phase(&battle)?;
-        let trace = recording.trace();
+        let from = session.log.borrow().len();
+        let view = first.phase(&battle)?;
+        let trace = session.trace(from);
         // The view is a function of the bytes it was read from: if they are unchanged, so is the
         // view. Only a change needs the full derivation, which may still find the same view.
         let same_tick = || {
@@ -430,7 +439,7 @@ impl Decoder {
         // A vanished side at END is evidence for carry-forward only. Do not follow
         // a logger which may already be filtering for a different player.
         let source = match view {
-            View::Local(_) => reader.counter_source(battle.identity.controller)?,
+            View::Local(_) => first.counter_source(battle.identity.controller)?,
             _ => None,
         };
         let recheck = || {
@@ -445,7 +454,7 @@ impl Decoder {
         let table = source.filter(|s| s.rows != 0);
         let operators = match table {
             Some(s) if !ended || previous.is_some_and(|last| last.source == Some(s)) => {
-                reader.operators(s.rows)?
+                first.operators(s.rows)?
             }
             _ => BTreeMap::new(),
         };
@@ -498,10 +507,10 @@ impl Decoder {
         {
             let controller = battle.identity.controller;
             // An unavailable board can coincide with a view switch, which the recheck reports.
-            let placement = match reader.board(&battle, local) {
+            let placement = match first.board(&battle, local) {
                 Ok(Some(mut placement)) if reader.check_map(controller, placement.map).is_ok() => {
                     if inline_camera && !placement.board.units.is_empty() {
-                        placement.board.camera = reader.camera(image).ok();
+                        placement.board.camera = first.camera(image).ok();
                     }
                     Ok(Some(placement))
                 }
@@ -636,66 +645,125 @@ const PAIRS: (&str, &str) = ("KeyValuePair`2[]", "System.Collections.Generic");
 struct Reader<'a, M> {
     memory: &'a M,
     classes: &'a Classes,
+    session: Option<&'a Session>,
 }
 
-/// Remembers every read and its bytes, so they can be compared again in a few reads.
-struct Recording<'a, M> {
-    memory: &'a M,
-    reads: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
+/// One read and the bytes it returned, by the object it was read from.
+struct Record {
+    base: u64,
+    offset: u64,
+    bytes: Vec<u8>,
 }
 
-impl<'a, M: Memory> Recording<'a, M> {
-    fn new(memory: &'a M) -> Self {
-        Self {
-            memory,
-            reads: Default::default(),
-        }
-    }
-
-    fn trace(self) -> Trace {
-        let mut reads = self.reads.into_inner();
-        reads.sort_by_key(|(address, _)| *address);
-        let mut spans: Vec<Span> = Vec::new();
-        for (address, bytes) in reads {
-            let end = address + bytes.len() as u64;
-            if let Some(span) = spans.last_mut()
-                && address <= span.start + span.len as u64 + TRACE_GAP
-                && end - span.start <= TRACE_SPAN
-            {
-                span.len = span.len.max((end - span.start) as usize);
-                span.parts.push(((address - span.start) as usize, bytes));
-            } else {
-                spans.push(Span {
-                    start: address,
-                    len: bytes.len(),
-                    parts: vec![(0, bytes)],
-                });
-            }
-        }
-        Trace(spans)
-    }
-}
-
-impl<M: Memory> Memory for Recording<'_, M> {
-    fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.memory.read(address, bytes)?;
-        self.reads.borrow_mut().push((address, bytes.to_vec()));
-        Ok(())
-    }
-}
-
-/// Recorded reads closer than this are re-read together. Below a page, the bytes between two
-/// readable records lie on the pages of one of them, so the joined read cannot fault.
-const TRACE_GAP: u64 = 256;
-const TRACE_SPAN: u64 = 4096;
-
+/// Several reads of one object taken again at once. Fields of one object lie in one
+/// allocation, so the bytes between two of them can be read too; reads of different objects
+/// are never joined.
 struct Span {
     start: u64,
     len: usize,
     parts: Vec<(usize, Vec<u8>)>,
 }
 
+const SPAN_LIMIT: u64 = 4096;
+
+fn spans<'r>(records: impl Iterator<Item = &'r Record>) -> Vec<Span> {
+    let mut records: Vec<_> = records.collect();
+    records.sort_by_key(|record| (record.base, record.offset));
+    let mut spans: Vec<(u64, Span)> = Vec::new();
+    for record in records {
+        let start = record.base + record.offset;
+        let end = start + record.bytes.len() as u64;
+        match spans.last_mut() {
+            Some((base, span))
+                if *base == record.base
+                    && end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT =>
+            {
+                span.len = span.len.max((end - span.start) as usize);
+                span.parts
+                    .push(((start - span.start) as usize, record.bytes.clone()));
+            }
+            _ => spans.push((
+                record.base,
+                Span {
+                    start,
+                    len: record.bytes.len(),
+                    parts: vec![(0, record.bytes.clone())],
+                },
+            )),
+        }
+    }
+    spans.into_iter().map(|(_, span)| span).collect()
+}
+
+/// The bytes a derivation was read from, to be compared again in one read per object.
 struct Trace(Vec<Span>);
+
+struct Fetched {
+    start: u64,
+    bytes: Vec<u8>,
+    served: Vec<bool>,
+}
+
+/// One sample's reads. The previous sample read the same objects, so their fields are fetched
+/// up front in one read per object and serve this sample's first reads. Each byte is served
+/// once: reading it again, as every recheck does, reads memory. A stale or failed fetch only
+/// leaves reads to memory. The log plans the next sample and traces derivations.
+#[derive(Default)]
+struct Session {
+    fetched: std::cell::RefCell<Vec<Fetched>>,
+    log: std::cell::RefCell<Vec<Record>>,
+}
+
+impl Session {
+    fn fetch(memory: &impl Memory, plan: &[(u64, usize)]) -> Self {
+        let fetched = plan
+            .iter()
+            .filter_map(|&(start, len)| {
+                let mut bytes = vec![0; len];
+                memory.read(start, &mut bytes).ok()?;
+                Some(Fetched {
+                    start,
+                    bytes,
+                    served: vec![false; len],
+                })
+            })
+            .collect();
+        Self {
+            fetched: std::cell::RefCell::new(fetched),
+            log: Default::default(),
+        }
+    }
+
+    fn serve(&self, address: u64, buffer: &mut [u8]) -> bool {
+        let mut fetched = self.fetched.borrow_mut();
+        let i = fetched.partition_point(|span| span.start <= address);
+        let Some(span) = i.checked_sub(1).map(|i| &mut fetched[i]) else {
+            return false;
+        };
+        let from = (address - span.start) as usize;
+        let to = from + buffer.len();
+        if to > span.bytes.len() || span.served[from..to].contains(&true) {
+            return false;
+        }
+        buffer.copy_from_slice(&span.bytes[from..to]);
+        span.served[from..to].fill(true);
+        true
+    }
+
+    fn trace(&self, from: usize) -> Trace {
+        Trace(spans(self.log.borrow()[from..].iter()))
+    }
+
+    /// Every object this sample read, by address.
+    fn plan(self) -> Vec<(u64, usize)> {
+        let mut plan: Vec<_> = spans(self.log.into_inner().iter())
+            .into_iter()
+            .map(|span| (span.start, span.len))
+            .collect();
+        plan.sort_unstable();
+        plan
+    }
+}
 
 impl<M: Memory> Reader<'_, M> {
     fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
@@ -820,7 +888,7 @@ impl<M: Memory> Reader<'_, M> {
 
     /// Whether every recorded read still returns its bytes.
     fn unchanged(&self, trace: &Trace) -> io::Result<bool> {
-        let mut buffer = [0; TRACE_SPAN as usize];
+        let mut buffer = [0; SPAN_LIMIT as usize];
         let mut large = Vec::new();
         for span in &trace.0 {
             let bytes = if span.len <= buffer.len() {
@@ -1275,20 +1343,27 @@ impl<M: Memory> Reader<'_, M> {
     ) -> io::Result<bool> {
         require(pointer(class), "invalid managed class")?;
         let key = (class, name, namespace);
-        if self.classes.0.lock().unwrap().contains(&key) {
-            return Ok(true);
+        if let Some(&matches) = self.classes.0.lock().unwrap().get(&key) {
+            return Ok(matches);
         }
-        let names = self.bytes::<16>(class, 16)?;
+        // Immutable metadata: neither served from nor recorded in a session.
+        let raw = Reader {
+            session: None,
+            ..*self
+        };
+        let names = raw.bytes::<16>(class, 16)?;
+        let mut matches = true;
         for (address, expected) in [(word64(&names), name), (word64(&names[8..]), namespace)] {
             let mut text = [0; 64];
             let text = &mut text[..expected.len() + 1];
-            self.read(address, 0, text)?;
+            raw.read(address, 0, text)?;
             if !text.starts_with(expected.as_bytes()) || text[expected.len()] != 0 {
-                return Ok(false);
+                matches = false;
+                break;
             }
         }
-        self.classes.0.lock().unwrap().insert(key);
-        Ok(true)
+        self.classes.0.lock().unwrap().insert(key, matches);
+        Ok(matches)
     }
 
     fn ptr(&self, base: u64, offset: u64) -> io::Result<u64> {
@@ -1313,7 +1388,18 @@ impl<M: Memory> Reader<'_, M> {
             address <= ADDRESS_LIMIT - buffer.len() as u64,
             "invalid read extent",
         )?;
-        self.memory.read(address, buffer)
+        let Some(session) = self.session else {
+            return self.memory.read(address, buffer);
+        };
+        if !session.serve(address, buffer) {
+            self.memory.read(address, buffer)?;
+        }
+        session.log.borrow_mut().push(Record {
+            base,
+            offset,
+            bytes: buffer.to_vec(),
+        });
+        Ok(())
     }
 }
 
@@ -2936,6 +3022,8 @@ mod tests {
                 switch.scene.u32(0x17_000 + LIST_HEAD + 8, 2);
             }
             switch.scene.u32(VALUES + 4, 100f32.to_bits());
+            // The race follows the order of first reads, which a fetched plan would reorder.
+            decoder.plan.clear();
             let first = match placement {
                 Placement::Stable => decoder.sample_stats(&switch, IMAGE),
                 Placement::Moved => decoder.sample_stats(
@@ -2994,6 +3082,52 @@ mod tests {
             );
             assert_eq!(rows, [(1, 100., !confirmed, false), (3, 300., true, true)]);
         }
+    }
+
+    #[test]
+    fn fetched_fields_serve_only_first_reads_and_rechecks_see_later_changes() {
+        /// Reads after the first `after` see a spectated seat.
+        struct Later<'a> {
+            scene: &'a Scene,
+            after: u64,
+            reads: Cell<u64>,
+        }
+        impl Memory for Later<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get() > self.after {
+                    patch(address, bytes, OBSERVER + 0x1c, &[2]);
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        let fetched = decoder.plan.len() as u64;
+        assert!(fetched > 0);
+        // Every first read is served from the fetch; the change reaches only the rechecks.
+        let later = Later {
+            scene: &scene,
+            after: fetched,
+            reads: Cell::new(0),
+        };
+        assert!(matches!(
+            decoder.sample(&later, IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+        // A fetch that sees the change is a consistent observation of it.
+        let early = Later {
+            scene: &scene,
+            after: 0,
+            reads: Cell::new(0),
+        };
+        assert!(matches!(
+            decoder.sample(&early, IMAGE),
+            Ok(Snapshot::State(Phase::Spectating))
+        ));
+        assert!(live(&mut decoder, &scene).estimated);
     }
 
     #[test]
@@ -3077,6 +3211,8 @@ mod tests {
                 change,
                 after_damage: Cell::new(false),
             };
+            // The race follows the order of first reads, which a fetched plan would reorder.
+            decoder.plan.clear();
             assert!(
                 matches!(decoder.sample(&racing, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData)
             );
