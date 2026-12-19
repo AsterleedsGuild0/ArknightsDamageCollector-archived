@@ -371,9 +371,19 @@ impl Decoder {
             self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
-        let view = reader.phase(&battle)?;
+        let recording = Recording::new(memory);
+        let view = Reader {
+            memory: &recording,
+            classes: &self.classes,
+        }
+        .phase(&battle)?;
+        let trace = recording.trace();
+        // The view is a function of the bytes it was read from: if they are unchanged, so is the
+        // view. Only a change needs the full derivation, which may still find the same view.
         let same_tick = || {
-            require(reader.phase(&battle)? == view, "garrison view changed")?;
+            if !reader.unchanged(&trace)? {
+                require(reader.phase(&battle)? == view, "garrison view changed")?;
+            }
             reader.same_tick(&battle)
         };
         let recheck_view = || stable(same_tick()?, "battle clock advanced");
@@ -624,6 +634,65 @@ struct Reader<'a, M> {
     classes: &'a Classes,
 }
 
+/// Remembers every read and its bytes, so they can be compared again in a few reads.
+struct Recording<'a, M> {
+    memory: &'a M,
+    reads: std::cell::RefCell<Vec<(u64, Vec<u8>)>>,
+}
+
+impl<'a, M: Memory> Recording<'a, M> {
+    fn new(memory: &'a M) -> Self {
+        Self {
+            memory,
+            reads: Default::default(),
+        }
+    }
+
+    fn trace(self) -> Trace {
+        let mut reads = self.reads.into_inner();
+        reads.sort_by_key(|(address, _)| *address);
+        let mut spans: Vec<Span> = Vec::new();
+        for (address, bytes) in reads {
+            let end = address + bytes.len() as u64;
+            if let Some(span) = spans.last_mut()
+                && address <= span.start + span.len as u64 + TRACE_GAP
+                && end - span.start <= TRACE_SPAN
+            {
+                span.len = span.len.max((end - span.start) as usize);
+                span.parts.push(((address - span.start) as usize, bytes));
+            } else {
+                spans.push(Span {
+                    start: address,
+                    len: bytes.len(),
+                    parts: vec![(0, bytes)],
+                });
+            }
+        }
+        Trace(spans)
+    }
+}
+
+impl<M: Memory> Memory for Recording<'_, M> {
+    fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.memory.read(address, bytes)?;
+        self.reads.borrow_mut().push((address, bytes.to_vec()));
+        Ok(())
+    }
+}
+
+/// Recorded reads closer than this are re-read together. Below a page, the bytes between two
+/// readable records lie on the pages of one of them, so the joined read cannot fault.
+const TRACE_GAP: u64 = 256;
+const TRACE_SPAN: u64 = 4096;
+
+struct Span {
+    start: u64,
+    len: usize,
+    parts: Vec<(usize, Vec<u8>)>,
+}
+
+struct Trace(Vec<Span>);
+
 impl<M: Memory> Reader<'_, M> {
     fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
         let class = self.ptr(root, 0)?;
@@ -741,6 +810,29 @@ impl<M: Memory> Reader<'_, M> {
         }
         self.same_list(rows, &list)?;
         Ok(operators)
+    }
+
+    /// Whether every recorded read still returns its bytes.
+    fn unchanged(&self, trace: &Trace) -> io::Result<bool> {
+        let mut buffer = [0; TRACE_SPAN as usize];
+        let mut large = Vec::new();
+        for span in &trace.0 {
+            let bytes = if span.len <= buffer.len() {
+                &mut buffer[..span.len]
+            } else {
+                large.resize(span.len, 0);
+                &mut large[..]
+            };
+            self.read(span.start, 0, bytes)?;
+            if span
+                .parts
+                .iter()
+                .any(|(offset, expected)| bytes[*offset..*offset + expected.len()] != expected[..])
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Only a forward clock change can return `Ok(false)`; under Wine a read of several
