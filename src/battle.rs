@@ -271,6 +271,18 @@ pub(crate) struct Decoder {
     plan: Vec<(u64, usize)>,
     /// The singleton store slot that held the garrison manager in the previous sample.
     manager_slot: Option<u64>,
+    /// The keys of the counter rows the previous sample read.
+    row_keys: Option<RowKeys>,
+}
+
+/// The keys of a counter row list as last read: each row's key string object and its key, if
+/// it names an operator. A list whose head (with its version) and rows are unchanged was not
+/// modified since, so its rows kept the same immutable strings alive: the keys still hold.
+struct RowKeys {
+    rows: u64,
+    head: [u8; 16],
+    entries: Vec<u8>,
+    keys: Vec<(u64, Option<String>)>,
 }
 
 impl Decoder {
@@ -299,12 +311,14 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let session = Session::fetch(memory, &self.plan, self.manager_slot);
+        let mut session = Session::fetch(memory, &self.plan, self.manager_slot);
+        session.row_keys = std::cell::RefCell::new(self.row_keys.take());
         let result = match self.read(memory, &session, image, inline_camera, &mut verified) {
             Err(error) if torn(&error) => Ok(Snapshot::Skipped),
             result => result,
         };
         self.manager_slot = session.manager_slot.get();
+        self.row_keys = session.row_keys.take();
         self.plan = session.plan();
         // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
         if !matches!(result, Ok(Snapshot::Skipped)) {
@@ -858,6 +872,8 @@ struct Session {
     log: std::cell::RefCell<Vec<Record>>,
     /// The singleton store slot to look for the garrison manager first, then where it was.
     manager_slot: std::cell::Cell<Option<u64>>,
+    /// The previous sample's row keys, then this sample's.
+    row_keys: std::cell::RefCell<Option<RowKeys>>,
 }
 
 impl Session {
@@ -878,6 +894,7 @@ impl Session {
             fetched: std::cell::RefCell::new(fetched),
             log: Default::default(),
             manager_slot: std::cell::Cell::new(manager_slot),
+            row_keys: Default::default(),
         }
     }
 
@@ -1040,23 +1057,35 @@ impl<M: Memory> Reader<'_, M> {
         }))
     }
 
-    /// Also returns each key's string object: strings are immutable, and the rows keep them
-    /// alive, so a unit naming the same object names the same key.
+    /// Also returns each row's key string object and its key, if it names an operator: strings
+    /// are immutable, and the rows keep them alive, so a unit naming the same object names the
+    /// same key. The keys of an unmodified list are taken from the previous sample.
     fn operators(
         &self,
         rows: u64,
-        keys: &mut Vec<(u64, String)>,
+        keys: &mut Vec<(u64, Option<String>)>,
     ) -> io::Result<BTreeMap<String, OperatorDamage>> {
         let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
+        let known = self
+            .session
+            .and_then(|session| session.row_keys.take())
+            .filter(|last| last.rows == rows && last.head == list.head && last.entries == entries)
+            .map(|last| last.keys);
         let mut held = Vec::new();
         list.hold(rows, &entries, &mut held);
-        self.holding(&mut held, "operator rows changed while reading", |held| {
+        let operators = self.holding(&mut held, "operator rows changed while reading", |held| {
             let mut operators = BTreeMap::new();
             let mut text = [0; MAX_KEY * 2];
-            for entry in entries.chunks_exact(ROW_SIZE) {
-                if let Some(key) = self.operator_key(word64(entry), &mut text)? {
-                    keys.push((word64(entry), key.to_owned()));
-                    match operators.entry(key.to_owned()) {
+            for (i, entry) in entries.chunks_exact(ROW_SIZE).enumerate() {
+                let key = match &known {
+                    Some(known) => known[i].1.clone(),
+                    None => self
+                        .operator_key(word64(entry), &mut text)?
+                        .map(str::to_owned),
+                };
+                keys.push((word64(entry), key.clone()));
+                if let Some(key) = key {
+                    match operators.entry(key) {
                         Entry::Vacant(slot) => {
                             slot.insert(self.damage(word64(&entry[8..]), held)?);
                         }
@@ -1065,7 +1094,17 @@ impl<M: Memory> Reader<'_, M> {
                 }
             }
             Ok(operators)
-        })
+        })?;
+        // Only rows that held still while their keys were read vouch for them.
+        if let Some(session) = self.session {
+            *session.row_keys.borrow_mut() = Some(RowKeys {
+                rows,
+                head: list.head,
+                entries,
+                keys: keys.clone(),
+            });
+        }
+        Ok(operators)
     }
 
     /// Runs a derivation that defers its stability checks into `held`. A derivation error after
@@ -1197,7 +1236,7 @@ impl<M: Memory> Reader<'_, M> {
         battle: &Battle,
         refs: &ControllerRefs,
         local: &Local,
-        keys: &[(u64, String)],
+        keys: &[(u64, Option<String>)],
     ) -> io::Result<Option<Placement>> {
         let controller = battle.identity.controller;
         let (map, level_id) = (refs.map, refs.level_id);
@@ -1322,7 +1361,7 @@ impl<M: Memory> Reader<'_, M> {
         battle: &Battle,
         manager: u64,
         local: &Local,
-        keys: &[(u64, String)],
+        keys: &[(u64, Option<String>)],
         sources: &mut Vec<Record>,
         mut place: impl FnMut(&str, u64, u32),
     ) -> io::Result<Vec<Record>> {
@@ -1368,7 +1407,9 @@ impl<M: Memory> Reader<'_, M> {
             self.local_units(local, battle.side, slots, held, sources, |fields, held| {
                 let id = field64(fields, UNIT_ID);
                 let key = match keys.iter().find(|(object, _)| *object == id) {
-                    Some((_, key)) => key.as_str(),
+                    Some((_, Some(key))) => key.as_str(),
+                    // A row's key that names no operator.
+                    Some((_, None)) => return Ok(()),
                     None => match self.operator_key(id, &mut text)? {
                         Some(key) => key,
                         None => return Ok(()),
@@ -2431,7 +2472,9 @@ mod tests {
         scene.u32(second + 16, 1500f32.to_bits());
         let healing = live(&mut decoder, &scene);
         assert_eq!(healing.round_marker, reset.round_marker + 1);
+        // Replacing a row modifies the list: strings are immutable.
         scene.put(0x1b_000 + 30, &u16::from(b'c').to_le_bytes());
+        scene.u32(0x17_000 + LIST_HEAD + 12, 1);
         let replaced = live(&mut decoder, &scene);
         assert_eq!(replaced.round_marker, healing.round_marker + 1);
         assert!(replaced.operators.contains_key("char_c"));
