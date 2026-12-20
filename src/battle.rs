@@ -483,7 +483,9 @@ impl Decoder {
         let frame = battle.frame();
         let time = battle.time();
         let previous = self.tracking.as_ref().filter(|last| {
-            id.continues(last.id)
+            // An ended group is not followed into the next HUD round: its table is no
+            // longer trusted there.
+            (last.id == id || (!last.ended && id.continues(last.id)))
                 && last.identity == battle.identity
                 && (last.side == battle.side || matches!(view, View::Finished(_)))
                 && frame >= last.frame
@@ -2322,7 +2324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_type_or_hud_round_splits_even_when_the_clock_does_not_restart() {
+    fn a_new_type_splits_even_when_the_clock_does_not_restart_but_a_hud_round_alone_does_not() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         let normal = live(&mut decoder, &scene);
@@ -2343,47 +2345,74 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 2
         );
+        // The HUD round advancing while the battle, its clock and its counters go on is the
+        // round finishing, not a new engagement; a reset table or clock is.
         scene.u32(CENTER + 0x3c, 12);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 2
+        );
+        scene.u32(CENTER + 0x3c, 13);
+        scene.u32(VALUES + 4, 1f32.to_bits());
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 3
         );
+        scene.u32(CENTER + 0x3c, 15);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 4
+        );
     }
 
     #[test]
-    fn a_joint_defense_keeps_its_group_when_the_hud_round_advances_as_it_ends() {
-        for ended_at_once in [false, true] {
-            let mut scene = Scene::new();
-            scene.combat(5, 29, 1);
-            let mut decoder = Decoder::default();
-            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
-            live(&mut decoder, &scene);
-            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-            let defense = live(&mut decoder, &scene);
-            assert!(!defense.estimated);
-            // The round counter moves on before, or together with, the shared completion.
-            scene.u32(CENTER + 0x3c, 12);
-            scene.clock(61, 3 * SECOND);
-            if !ended_at_once {
-                let last = live(&mut decoder, &scene);
-                assert_eq!(last.round_marker, defense.round_marker);
-                assert!(!last.estimated && !last.ended);
-            }
-            scene.put(ACTIVE + 0x10, &[1]);
-            let end = live(&mut decoder, &scene);
-            assert!(end.ended && !end.estimated);
-            assert_eq!(end.round_marker, defense.round_marker);
-            assert_eq!(end.operators, defense.operators);
+    fn a_battle_keeps_its_group_when_the_hud_round_advances_as_it_ends() {
+        enum Advance {
+            Before,
+            With,
+            After,
         }
-        // A normal battle's round does not move on while it runs.
-        let mut scene = Scene::new();
-        let mut decoder = Decoder::default();
-        let normal = live(&mut decoder, &scene);
-        scene.u32(CENTER + 0x3c, 12);
-        assert_eq!(
-            live(&mut decoder, &scene).round_marker,
-            normal.round_marker + 1
-        );
+        for (kind, area, flag) in [(4, 25, FINISHED), (5, 29, ACTIVE + 0x10)] {
+            for advance in [Advance::Before, Advance::With, Advance::After] {
+                let mut scene = Scene::new();
+                scene.combat(kind, area, 1);
+                let mut decoder = Decoder::default();
+                scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                live(&mut decoder, &scene);
+                scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+                let battle = live(&mut decoder, &scene);
+                assert!(!battle.estimated);
+                scene.clock(61, 3 * SECOND);
+                // The round counter moves on before, with or after the completion shows.
+                match advance {
+                    Advance::Before => {
+                        scene.u32(CENTER + 0x3c, 12);
+                        let last = live(&mut decoder, &scene);
+                        assert_eq!(last.round_marker, battle.round_marker);
+                        assert!(!last.estimated && !last.ended);
+                    }
+                    Advance::With => scene.u32(CENTER + 0x3c, 12),
+                    // An ended group is settled; its table is not read under the new round.
+                    Advance::After => {
+                        scene.put(flag, &[1]);
+                        let end = live(&mut decoder, &scene);
+                        assert!(end.ended && !end.estimated);
+                        assert_eq!(end.round_marker, battle.round_marker);
+                        scene.u32(CENTER + 0x3c, 12);
+                        assert!(matches!(
+                            decoder.sample(&scene, IMAGE),
+                            Ok(Snapshot::State(Phase::Settling))
+                        ));
+                        continue;
+                    }
+                }
+                scene.put(flag, &[1]);
+                let end = live(&mut decoder, &scene);
+                assert!(end.ended && !end.estimated);
+                assert_eq!(end.round_marker, battle.round_marker);
+                assert_eq!(end.operators, battle.operators);
+            }
+        }
     }
 
     #[test]

@@ -80,16 +80,16 @@ pub(super) struct Engagement {
 }
 
 impl Engagement {
-    /// Whether this is `last` itself, or `last` as a joint defense finishes: its HUD round
-    /// advances up to a few ticks before its completion shows, while its battle and clock go
-    /// on. The next round's joint defense follows a normal battle, never this one directly.
+    /// Whether this is `last` itself, or `last` as its round finishes: the HUD round advances
+    /// within a few ticks of the last battle's completion, before or after it shows, while the
+    /// battle and its clock go on. The caller still requires the same controller, a forward
+    /// clock and continuing counters, which the next round's battle does not have.
     pub(super) fn continues(self, last: Self) -> bool {
         self == last
-            || (last.kind == Kind::Help
-                && Self {
-                    round: last.round.wrapping_add(1),
-                    ..last
-                } == self)
+            || Self {
+                round: last.round.wrapping_add(1),
+                ..last
+            } == self
     }
 }
 
