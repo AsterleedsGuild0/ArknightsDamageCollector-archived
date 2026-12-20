@@ -25,6 +25,9 @@ pub(crate) const BATCH: usize = 8;
 /// While attached, the game's exit is checked through its handle at every read; a second
 /// client, which only a process snapshot reveals, is looked for this often.
 const DISCOVERY: Duration = Duration::from_secs(1);
+/// How long a failed read waits for the game to report its exit before the failure is fatal.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+const EXIT_POLL: Duration = Duration::from_millis(50);
 // Bound the response time to a new frequency or Stop, even at one sample per second.
 pub(crate) const CONTROL_POLL: Duration = Duration::from_millis(20);
 
@@ -262,8 +265,30 @@ impl Sampler {
             } else {
                 decoder.sample(&*game, game.image())
             };
-            worker::classify(snapshot).map(Some)
+            match worker::classify(snapshot) {
+                // Reads of an exiting game fail (access denied under Wine) before its exit
+                // code is set: such a failure is the game leaving, not a fault of the reader.
+                Err(error) if Self::exited(&game) => {
+                    drop(error);
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
         })
+    }
+
+    /// Whether the game exits within `EXIT_GRACE`, polled through the read handle.
+    fn exited(game: &Game) -> bool {
+        let deadline = Instant::now() + EXIT_GRACE;
+        loop {
+            if !matches!(game.running(), Ok(true)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(EXIT_POLL);
+        }
     }
 
     pub(super) fn spawn<I: Iterator<Item = Message>>(

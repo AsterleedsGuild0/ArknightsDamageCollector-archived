@@ -30,6 +30,7 @@ Error outcomes are decided by `io::ErrorKind` and raw Win32 codes:
 |`InvalidData`, `UnexpectedEof`, Win32 `299`/`487`/`998` while sampling|`Message::InvalidFrame`, then `Phase::Rechecking`; nothing is written|
 |A torn read: the battle clock moved forward, or a list, dictionary or row changed between two reads of it (`stable()`, `ErrorKind::Interrupted`)|`Snapshot::Skipped`: no message and no interruption; the poll is dropped like a missed one, nothing is written, and the camera target stays. The camera reader keeps its last pose|
 |`Snapshot::Waiting` or attach `Ok(None)`|`Phase::Loading`; retry on the next tick|
+|Any other sampling error while the game exits within 3 s (`sampling::EXIT_GRACE`, polled through the read handle): reads of an exiting game fail, with access denied under Wine, before its exit code is set|The game is gone: back to waiting for a client, not fatal|
 |Stage `open_read_handle` with raw Win32 `5`|The only UAC trigger: the process must not already be elevated, and the UAC policy must allow it; otherwise fatal|
 |Anything else, including UAC cancel `1223`|Fatal: `run()` returns the error and the process exits with code 1|
 
