@@ -478,7 +478,7 @@ impl Decoder {
         let frame = battle.frame();
         let time = battle.time();
         let previous = self.tracking.as_ref().filter(|last| {
-            last.id == id
+            id.continues(last.id)
                 && last.identity == battle.identity
                 && (last.side == battle.side || matches!(view, View::Finished(_)))
                 && frame >= last.frame
@@ -2342,6 +2342,42 @@ mod tests {
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 3
+        );
+    }
+
+    #[test]
+    fn a_joint_defense_keeps_its_group_when_the_hud_round_advances_as_it_ends() {
+        for ended_at_once in [false, true] {
+            let mut scene = Scene::new();
+            scene.combat(5, 29, 1);
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            let defense = live(&mut decoder, &scene);
+            assert!(!defense.estimated);
+            // The round counter moves on before, or together with, the shared completion.
+            scene.u32(CENTER + 0x3c, 12);
+            scene.clock(61, 3 * SECOND);
+            if !ended_at_once {
+                let last = live(&mut decoder, &scene);
+                assert_eq!(last.round_marker, defense.round_marker);
+                assert!(!last.estimated && !last.ended);
+            }
+            scene.put(ACTIVE + 0x10, &[1]);
+            let end = live(&mut decoder, &scene);
+            assert!(end.ended && !end.estimated);
+            assert_eq!(end.round_marker, defense.round_marker);
+            assert_eq!(end.operators, defense.operators);
+        }
+        // A normal battle's round does not move on while it runs.
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let normal = live(&mut decoder, &scene);
+        scene.u32(CENTER + 0x3c, 12);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 1
         );
     }
 

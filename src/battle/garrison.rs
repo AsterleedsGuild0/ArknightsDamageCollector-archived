@@ -79,6 +79,20 @@ pub(super) struct Engagement {
     seat: u32,
 }
 
+impl Engagement {
+    /// Whether this is `last` itself, or `last` as a joint defense finishes: its HUD round
+    /// advances up to a few ticks before its completion shows, while its battle and clock go
+    /// on. The next round's joint defense follows a normal battle, never this one directly.
+    pub(super) fn continues(self, last: Self) -> bool {
+        self == last
+            || (last.kind == Kind::Help
+                && Self {
+                    round: last.round.wrapping_add(1),
+                    ..last
+                } == self)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) enum View {
     State(Phase),
