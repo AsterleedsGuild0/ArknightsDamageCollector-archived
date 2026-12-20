@@ -2416,6 +2416,43 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_battle_whose_round_moves_on_during_a_read_skips_it() {
+        /// Once the counters are read, the HUD round has advanced.
+        struct Advancing<'a>(&'a Scene, Cell<bool>);
+        impl Memory for Advancing<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.0.read(address, bytes)?;
+                if covers(address, bytes, VALUES) {
+                    self.1.set(true);
+                }
+                if self.1.get() {
+                    patch(address, bytes, CENTER + 0x3c, &12u32.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        live(&mut decoder, &scene);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[1]);
+        let end = live(&mut decoder, &scene);
+        assert!(end.ended && !end.estimated);
+        decoder.plan.clear();
+        assert!(matches!(
+            decoder.sample(&Advancing(&scene, Cell::new(false)), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
+        // Settlement corrections of the same round stay in its group, not estimated.
+        scene.u32(VALUES + 4, 20f32.to_bits());
+        let corrected = live(&mut decoder, &scene);
+        assert!(corrected.ended && !corrected.estimated);
+        assert_eq!(corrected.round_marker, end.round_marker);
+    }
+
+    #[test]
     fn the_game_moving_on_during_a_status_only_poll_skips_it() {
         /// Once the state machine is read, `at` reads as `value`.
         struct MovingOn<'a> {

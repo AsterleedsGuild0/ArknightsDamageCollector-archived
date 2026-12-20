@@ -104,18 +104,20 @@ pub(super) enum View {
 }
 
 impl View {
-    /// Whether this is `earlier`'s local battle, now complete: it ended between the two
-    /// derivations. Still the same engagement of the same seat, so nothing was misattributed.
+    /// Whether this is `earlier`'s local battle, complete: it ended between the two
+    /// derivations, or its completion moved on (its side released, or the HUD round advanced).
+    /// Still the same engagement of the same seat, so nothing was misattributed.
     pub(super) fn ends(&self, earlier: &View) -> bool {
-        let View::Local(before) = earlier else {
-            return false;
+        let before = match earlier {
+            View::Local(local) => local.id,
+            View::Finished(id) => *id,
+            _ => return false,
         };
-        !before.ended
-            && match self {
-                View::Finished(id) => *id == before.id,
-                View::Local(after) => after.ended && after.id == before.id,
-                _ => false,
-            }
+        match self {
+            View::Finished(id) => id.continues(before),
+            View::Local(after) => after.ended && after.id.continues(before),
+            _ => false,
+        }
     }
 }
 
