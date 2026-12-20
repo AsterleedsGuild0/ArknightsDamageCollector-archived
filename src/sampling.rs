@@ -258,12 +258,21 @@ impl Sampler {
             {
                 return Ok(None);
             }
-            let snapshot = if let Some(camera) = &camera {
-                let result = decoder.sample_stats(&*game, game.image());
-                camera.follow(decoder.camera_target());
-                result
-            } else {
-                decoder.sample(&*game, game.image())
+            let mut sample = || {
+                if let Some(camera) = &camera {
+                    let result = decoder.sample_stats(&*game, game.image());
+                    camera.follow(decoder.camera_target());
+                    result
+                } else {
+                    decoder.sample(&*game, game.image())
+                }
+            };
+            // A torn read ended at a change the game just made, usually a tick of the battle
+            // clock: reading again at once has almost the whole tick to itself, instead of
+            // losing this poll.
+            let snapshot = match sample() {
+                Ok(crate::battle::Snapshot::Skipped) => sample(),
+                snapshot => snapshot,
             };
             match worker::classify(snapshot) {
                 // Reads of an exiting game fail (access denied under Wine) before its exit

@@ -28,7 +28,7 @@
 |---|---|
 |连接或采样返回 `Unsupported`|`Monitor::reject()`：该 PID 保持 `Notice::Locked`，直到客户端退出或出现其他 PID|
 |采样时出现 `InvalidData`、`UnexpectedEof` 或 Win32 `299`/`487`/`998`|转为 `Message::InvalidFrame`，状态为 `Phase::Rechecking`，不写入|
-|读取被并发修改：战斗时钟前进，或列表、字典、条目在两次读取之间发生变化（`stable()`，`ErrorKind::Interrupted`）|返回 `Snapshot::Skipped`：不发消息，也不算中断；像漏掉一次轮询一样丢弃本次读数，不写入，镜头目标保持不变。镜头读取线程保留上一个镜头位姿|
+|读取被并发修改：战斗时钟前进，或列表、字典、条目在两次读取之间发生变化（`stable()`，`ErrorKind::Interrupted`）|`sampling` 立即重读一次（时钟刚前进后，这次读取几乎独占整个时钟周期）；若仍被并发修改，返回 `Snapshot::Skipped`：不发消息，也不算中断；像漏掉一次轮询一样丢弃本次读数，不写入，镜头目标保持不变。镜头读取线程保留上一个镜头位姿|
 |`Snapshot::Waiting`，或连接返回 `Ok(None)`|状态为 `Phase::Loading`，下次轮询重试|
 |采样时出现其他错误，且游戏在 3 s 内退出（`sampling::EXIT_GRACE`，通过读取句柄轮询）：正在退出的游戏在退出码设置之前读取就会失败（Wine 下为拒绝访问）|视为游戏已退出：回到等待客户端，不算致命错误|
 |`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
