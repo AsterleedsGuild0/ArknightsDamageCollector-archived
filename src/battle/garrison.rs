@@ -89,6 +89,22 @@ pub(super) enum View {
     Local(Local),
 }
 
+impl View {
+    /// Whether this is `earlier`'s local battle, now complete: it ended between the two
+    /// derivations. Still the same engagement of the same seat, so nothing was misattributed.
+    pub(super) fn ends(&self, earlier: &View) -> bool {
+        let View::Local(before) = earlier else {
+            return false;
+        };
+        !before.ended
+            && match self {
+                View::Finished(id) => *id == before.id,
+                View::Local(after) => after.ended && after.id == before.id,
+                _ => false,
+            }
+    }
+}
+
 /// The reference chain and ownership evidence for one local view.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Local {

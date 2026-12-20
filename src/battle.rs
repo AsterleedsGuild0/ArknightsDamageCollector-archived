@@ -442,6 +442,9 @@ impl Decoder {
                     let again = reader.holding(&mut Vec::new(), COLLECTIONS_CHANGED, |held| {
                         reader.phase(&battle, held)
                     })?;
+                    // The battle ending during this read is the game moving on, like a clock
+                    // tick: the next poll reads its end. Any other change of view is not.
+                    stable(!again.ends(&view), "battle ended while reading")?;
                     require(again == view, "garrison view changed")?;
                 }
                 require(
@@ -3560,11 +3563,9 @@ mod tests {
             CTRL + PLAYER_SIDE,
             CENTER + 0x3c,
             MACHINE + 0x60,
-            ACTIVE + 0x10,
             ACTIVE + 0x18,
             OBSERVER + 0x18,
             AREA - 4,
-            FINISHED,
         ] {
             let racing = Racing {
                 scene: &scene,
@@ -3578,6 +3579,31 @@ mod tests {
             );
             assert!(live(&mut decoder, &scene).estimated);
             assert_eq!(live(&mut decoder, &scene).round_marker, initial);
+        }
+
+        // The battle ending during the read is not a failed read: the poll is skipped, and
+        // the next one reads the end of the same group without marking it estimated.
+        for flag in [ACTIVE + 0x10, FINISHED] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            let round = live(&mut decoder, &scene).round_marker;
+            let racing = Racing {
+                scene: &scene,
+                change: flag,
+                after_damage: Cell::new(false),
+            };
+            decoder.plan.clear();
+            assert!(matches!(
+                decoder.sample(&racing, IMAGE),
+                Ok(Snapshot::Skipped)
+            ));
+            scene.put(flag, &[1]);
+            let end = live(&mut decoder, &scene);
+            assert!(end.ended && !end.estimated);
+            assert_eq!(end.round_marker, round);
         }
     }
 
