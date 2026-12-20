@@ -535,6 +535,18 @@ impl Decoder {
             self.interrupted = true;
             return Ok(Snapshot::Waiting);
         }
+        // A joint defense starts on the table its battle ended with, about a poll before the
+        // game clears it: the same rows with the ended group's exact counters are not this
+        // engagement's. A restart of the same engagement is a new group as before.
+        if previous.is_none()
+            && !ended
+            && !operators.is_empty()
+            && self.tracking.as_ref().is_some_and(|last| {
+                last.ended && last.id != id && last.source == table && last.counters == operators
+            })
+        {
+            return Ok(Snapshot::State(Phase::Starting));
+        }
 
         let previous = previous.filter(|last| {
             ended || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
@@ -653,18 +665,20 @@ impl Decoder {
                         || sampled.duration_since(last.sampled) > Duration::from_secs(2)
                 }));
         self.interrupted = lost;
-        // The frame moves to the recorder. Reuse the decoder's keys between polls.
+        // The frame moves to the recorder. Reuse the decoder's keys between polls. An ended
+        // group keeps its counters to recognize its table under the next engagement.
         let mut counters = BTreeMap::new();
-        if !ended {
-            if continuing && let Some(last) = self.tracking.take() {
-                counters = last.counters;
-            }
-            for (key, value) in &operators {
-                if let Some(old) = counters.get_mut(key) {
-                    old.clone_from(value);
-                } else {
-                    counters.insert(key.clone(), value.clone());
-                }
+        if continuing && let Some(last) = self.tracking.take() {
+            counters = last.counters;
+        }
+        if ended {
+            counters.retain(|key, _| operators.contains_key(key));
+        }
+        for (key, value) in &operators {
+            if let Some(old) = counters.get_mut(key) {
+                old.clone_from(value);
+            } else {
+                counters.insert(key.clone(), value.clone());
             }
         }
         self.tracking = Some(Tracking {
@@ -2326,6 +2340,50 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 3
         );
+    }
+
+    #[test]
+    fn a_joint_defense_does_not_start_on_the_table_its_battle_ended_with() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        live(&mut decoder, &scene);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let battle = live(&mut decoder, &scene);
+        scene.put(FINISHED, &[1]);
+        let ended = live(&mut decoder, &scene);
+        assert!(ended.ended && !ended.estimated);
+        assert_eq!(ended.round_marker, battle.round_marker);
+
+        // The joint defense begins before the game clears the table.
+        scene.put(FINISHED, &[0]);
+        scene.combat(5, 29, 1);
+        scene.clock(90, 3 * SECOND);
+        for _ in 0..2 {
+            assert!(matches!(
+                decoder.sample(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Starting))
+            ));
+        }
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let cleared = live(&mut decoder, &scene);
+        assert!(cleared.operators.is_empty());
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        scene.u32(VALUES + 4, 1f32.to_bits());
+        let defense = live(&mut decoder, &scene);
+        assert_eq!(defense.round_marker, battle.round_marker + 1);
+        assert!(!defense.estimated);
+
+        // Counters that moved on are a battle in progress, as before.
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[1]);
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[0]);
+        scene.combat(5, 29, 1);
+        scene.u32(VALUES + 4, 9999f32.to_bits());
+        assert!(live(&mut decoder, &scene).estimated);
     }
 
     #[test]
