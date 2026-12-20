@@ -620,10 +620,10 @@ impl Decoder {
                 }
                 placement => (placement, recheck()),
             };
-            match (
-                same.and_then(|same| stable(same, "battle clock advanced")),
-                placement,
-            ) {
+            // The counters passed their own recheck within their tick. A forward tick during
+            // placement changes neither them nor a placement whose every read held still, so
+            // only a rewind (an error of the clock read) rejects here.
+            match (same.map(|_forward| ()), placement) {
                 (Err(error), _) if !torn(&error) => {
                     lost = true;
                     None
@@ -2450,6 +2450,46 @@ mod tests {
         let corrected = live(&mut decoder, &scene);
         assert!(corrected.ended && !corrected.estimated);
         assert_eq!(corrected.round_marker, end.round_marker);
+    }
+
+    #[test]
+    fn a_tick_during_placement_keeps_the_frame_of_its_counters_and_a_rewind_does_not() {
+        /// The clock moves once the counters' recheck has read it, the second clock read.
+        struct Ticking<'a> {
+            scene: &'a Scene,
+            frame: u32,
+            clock_reads: Cell<u32>,
+        }
+        impl Memory for Ticking<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if self.clock_reads.get() >= 2 {
+                    patch(address, bytes, CLOCK_AT, &self.frame.to_le_bytes());
+                }
+                if covers(address, bytes, CLOCK_AT) {
+                    self.clock_reads.set(self.clock_reads.get() + 1);
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let ticking = |frame| Ticking {
+            scene: &scene,
+            frame,
+            clock_reads: Cell::new(0),
+        };
+        let Ok(Snapshot::Live(frame)) = decoder.sample_stats(&ticking(61), IMAGE) else {
+            panic!("expected the frame of the counters' tick");
+        };
+        assert_eq!(frame.frame, 60);
+        assert_eq!(frame.board.unwrap().units.len(), 1);
+        assert!(decoder.camera_target().is_some());
+        assert!(matches!(
+            decoder.sample_stats(&ticking(59), IMAGE),
+            Ok(Snapshot::Interrupted(_))
+        ));
+        assert!(decoder.camera_target().is_none());
     }
 
     #[test]
