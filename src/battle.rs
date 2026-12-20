@@ -433,6 +433,8 @@ impl Decoder {
         // Then the clock tells a forward tick (`Ok(false)`) from a rewind.
         let tick = || Ok(reader.clock(&battle)? == (battle.frame(), battle.time()));
         let check = |joined: &Trace, source: Option<&Trace>| {
+            // Only a poll that reads counters passes their source.
+            let counted = source.is_some();
             if !reader.unchanged(joined)? {
                 stable(reader.unchanged(&collections)?, COLLECTIONS_CHANGED)?;
                 if let Some(source) = source {
@@ -445,12 +447,15 @@ impl Decoder {
                     // The battle ending during this read is the game moving on, like a clock
                     // tick: the next poll reads its end. Any other change of view is not.
                     stable(!again.ends(&view), "battle ended while reading")?;
+                    // A status-only poll attributes nothing: the game moving on to another
+                    // state or battle during it leaves nothing to reject, and the next poll
+                    // reads where it went.
+                    stable(again == view || counted, "garrison state moved on")?;
                     require(again == view, "garrison view changed")?;
                 }
-                require(
-                    reader.unchanged(&identity_trace)?,
-                    "battle changed while reading",
-                )?;
+                let same = reader.unchanged(&identity_trace)?;
+                stable(same || counted, "battle moved on")?;
+                require(same, "battle changed while reading")?;
             }
             tick()
         };
@@ -2379,6 +2384,54 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 1
         );
+    }
+
+    #[test]
+    fn the_game_moving_on_during_a_status_only_poll_skips_it() {
+        /// Once the state machine is read, `at` reads as `value`.
+        struct MovingOn<'a> {
+            scene: &'a Scene,
+            at: u64,
+            value: u32,
+            seen: Cell<bool>,
+        }
+        impl Memory for MovingOn<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if self.seen.get() {
+                    patch(address, bytes, self.at, &self.value.to_le_bytes());
+                }
+                if covers(address, bytes, MACHINE + 0x5c) {
+                    self.seen.set(true);
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        scene.phase(2, 0);
+        scene.u32(CTRL + STATE, 1);
+        // The battle state advances, the side is assigned, or the garrison state changes.
+        for (at, value) in [
+            (CTRL + STATE, 2),
+            (CTRL + PLAYER_SIDE, 2),
+            (MACHINE + 0x5c, 9),
+        ] {
+            let mut decoder = Decoder::default();
+            let moving = MovingOn {
+                scene: &scene,
+                at,
+                value,
+                seen: Cell::new(false),
+            };
+            assert!(
+                matches!(decoder.sample_stats(&moving, IMAGE), Ok(Snapshot::Skipped)),
+                "{at:x}"
+            );
+            assert!(matches!(
+                decoder.sample_stats(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Preparing))
+            ));
+        }
     }
 
     #[test]
