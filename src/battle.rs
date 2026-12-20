@@ -1009,7 +1009,10 @@ impl<M: Memory> Reader<'_, M> {
             },
             mode_class,
             statics,
-            tick: self.bytes(statics, CLOCK)?,
+            // Read from memory after the fetch, never served by it: every fetched counter is
+            // then older than this tick, and the recheck finds both unchanged, so a frame is
+            // lost only to a tick between this read and the recheck, not during the fetch.
+            tick: self.raw().bytes(statics, CLOCK)?,
             state: field32(&fields, STATE),
             side: field32(&fields, PLAYER_SIDE),
         };
@@ -3804,7 +3807,7 @@ mod tests {
 
     #[test]
     fn a_concurrent_update_during_a_read_skips_it_without_interrupting_the_round() {
-        /// After `trigger` is read, every read starting at `at` sees `value` at byte `index`.
+        /// After the read of `trigger`, every read of `at` sees `value` at byte `index`.
         struct Concurrent<'a> {
             scene: &'a Scene,
             trigger: u64,
@@ -3816,11 +3819,11 @@ mod tests {
         impl Memory for Concurrent<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if covers(address, bytes, self.trigger) {
-                    self.seen.set(true);
-                }
                 if self.seen.get() {
                     patch(address, bytes, self.at + self.index as u64, &[self.value]);
+                }
+                if covers(address, bytes, self.trigger) {
+                    self.seen.set(true);
                 }
                 Ok(())
             }
@@ -3843,9 +3846,8 @@ mod tests {
         scene.u32(0x17_000 + LIST_HEAD + 8, 2);
         let target = stats_target(&mut decoder, &scene);
         for (trigger, at, index) in [
-            // The battle clock moves from frame 60 to 61 during the counters or the board.
-            (VALUES, CLOCK_AT, 0),
-            (ITEMS + ARRAY_DATA, CLOCK_AT, 0),
+            // The battle clock moves from frame 60 to 61 once this poll has read it.
+            (CLOCK_AT, CLOCK_AT, 0),
             // The version of the damage list, the counter rows and the garrison singletons.
             (VALUES, 0x1d_000 + LIST_HEAD, 12),
             (VALUES, 0x17_000 + LIST_HEAD, 12),
@@ -3861,9 +3863,21 @@ mod tests {
             assert!(!frame.estimated);
             assert_eq!(frame.round_marker, initial);
         }
+        // A tick while the previous sample's bytes are fetched, before this poll reads the
+        // clock, loses nothing: counters still unchanged at the recheck are that tick's.
+        {
+            let mut decoder = Decoder::default();
+            let round = live(&mut decoder, &scene).round_marker;
+            let Ok(Snapshot::Live(frame)) =
+                decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 61), IMAGE)
+            else {
+                panic!("expected the frame of the new tick");
+            };
+            assert_eq!((frame.frame, frame.round_marker), (61, round));
+        }
         // A rewind is still a discontinuity.
         assert!(matches!(
-            decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 59), IMAGE),
+            decoder.sample_stats(&update(&scene, CLOCK_AT, CLOCK_AT, 0, 59), IMAGE),
             Err(error) if error.kind() == ErrorKind::InvalidData
         ));
         assert!(decoder.camera_target().is_none());
@@ -3872,7 +3886,7 @@ mod tests {
         // A status-only poll is not a failed read either.
         scene.phase(2, 0);
         assert!(matches!(
-            decoder.sample(&update(&scene, MACHINE + 0x5c, CLOCK_AT, 0, 61), IMAGE),
+            decoder.sample(&update(&scene, CLOCK_AT, CLOCK_AT, 0, 61), IMAGE),
             Ok(Snapshot::Skipped)
         ));
         assert!(matches!(
