@@ -1,7 +1,8 @@
 import { computed, ref, watch, type Ref } from 'vue';
-import type { LivePhase } from './api';
+import type { LivePhase, LiveRow } from './api';
 import type { Messages } from './locales/en';
 import type { OverlayConfig } from './overlayConfig';
+import type { TrendColors } from './stores/live';
 
 // Stopping terminates the process. Pausing only affects the display on Windows
 // and Proton, and only a running macOS reader can resume after a connection error.
@@ -22,6 +23,41 @@ export function sessionAction(
 }
 
 type MetricTab = 'damage' | 'healing' | 'all';
+
+const operatorColors = {
+  light: {
+    dps: ['#3949ab', '#e65100', '#7b1fa2', '#0277bd', '#d81b60'],
+    hps: ['#1b7f4b', '#00897b'],
+  },
+  dark: {
+    dps: ['#8c9eff', '#ffb74d', '#ce93d8', '#4fc3f7', '#f06292'],
+    hps: ['#4ade80', '#2dd4bf'],
+  },
+};
+
+export function operatorLines(
+  slots: TrendColors,
+  rows: LiveRow[],
+  metric: MetricTab,
+  dark: boolean,
+) {
+  const colors = dark ? operatorColors.dark : operatorColors.light;
+  const lines = [];
+  for (const row of rows) {
+    for (const rate of ['dps', 'hps'] as const) {
+      if (metric !== 'all' && (metric === 'healing') !== (rate === 'hps')) continue;
+      if ((rate === 'dps' ? row.total : (row.healing ?? 0)) <= 0) continue;
+      const index = slots[rate].get(row.id);
+      if (index === undefined) continue;
+      const slot = index * 2 + Number(rate === 'hps');
+      const color =
+        colors[rate][index] ?? `hsl(${(slot * 137 + 210) % 360} 72% ${dark ? 66 : 38}%)`;
+      lines.push({ id: row.id, name: row.name, rate, color });
+    }
+  }
+  return lines.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
 export type DamageTypeKey = 'physical' | 'arts' | 'trueDamage' | 'elemental';
 type DamageSortKey = 'total' | 'share' | 'averageDps' | 'recentDps' | DamageTypeKey;
 type HealingSortKey = 'healing' | 'healingShare' | 'averageHps' | 'recentHps' | 'peakHps';

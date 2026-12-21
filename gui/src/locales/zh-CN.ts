@@ -42,7 +42,7 @@ const zhCN: Messages = {
     trendChart: '近 {seconds} 秒趋势',
     trendTeam: '团队 DPS / HPS',
     trendEmpty: '当前选择暂无趋势数据。',
-    trendOperators: '主力干员',
+    trendOperators: '按干员',
     peak: '峰值',
     sampledPeak: '曲线采样峰值',
     peakDps: '峰值 DPS',

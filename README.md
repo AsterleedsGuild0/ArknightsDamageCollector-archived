@@ -39,6 +39,8 @@ On macOS, the Live page hides the board count because it cannot currently verify
 
 History keeps each group's last received totals, including a correction delivered in the same batch as the next group. **Last observed** means that no end marker was received. The totals may be partial. Carried totals stay labelled separately and never supply a rate baseline.
 
+Per-operator charts list all contributors in internal ID order, not by rank. Damage and healing lines keep their own colors across waves, even if an operator leaves and returns. Stopping and restarting collection resets the colors. Extra lines get new colors when the palette runs out. The overlay reduces the legend font for long lists.
+
 A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap longer than three game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 
 When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.

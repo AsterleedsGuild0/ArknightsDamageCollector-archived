@@ -44,7 +44,7 @@ const en = {
     trendChart: 'Recent {seconds} s',
     trendTeam: 'Team DPS & HPS',
     trendEmpty: 'No trend data for this selection yet.',
-    trendOperators: 'Top operators',
+    trendOperators: 'Per operator',
     peak: 'Peak',
     sampledPeak: 'Chart sample peak',
     peakDps: 'Peak 5 s DPS',

@@ -230,7 +230,7 @@ pub enum Metric {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Series {
-    /// One line per operator, the highest damage first.
+    /// One line per contributing operator, in internal ID order.
     Operators,
     /// One line for all operators together.
     Total,

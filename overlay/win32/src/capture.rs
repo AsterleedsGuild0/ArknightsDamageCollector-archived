@@ -289,6 +289,9 @@ pub struct Board {
     /// Minimum snapshot position required for live rates and active status.
     fresh_from: Position,
     samples: VecDeque<Sample>,
+    // One palette per metric for this overlay session. Missing from a wave
+    // does not mean sold, so never recycle an operator's index on a round change.
+    pub(crate) chart_colors: [BTreeMap<String, usize>; 2],
     placement: Option<(CameraKey, Placement)>,
     keep: Option<Duration>,
     retention: Option<Retention>,
@@ -324,6 +327,7 @@ impl Board {
             visible_from: (0, 0),
             fresh_from: (0, 0),
             samples: VecDeque::new(),
+            chart_colors: Default::default(),
             placement: None,
             keep,
             retention: None,
@@ -519,6 +523,18 @@ impl Board {
 
     pub(crate) fn push(&mut self, sample: Sample) {
         let now = sample.seconds;
+        for (colors, totals) in self
+            .chart_colors
+            .iter_mut()
+            .zip([&sample.damage, &sample.healing])
+        {
+            // Totals is a BTreeMap: simultaneous newcomers get colors in ID order.
+            for (key, &value) in totals {
+                if value > 0.0 && !colors.contains_key(key) {
+                    colors.insert(key.clone(), colors.len());
+                }
+            }
+        }
         // A carried end is a label, not a replacement for a real point at this time.
         if self
             .samples
