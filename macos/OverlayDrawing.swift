@@ -300,7 +300,11 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
         }
     }
     let nameStyle = dense ? OverlayTextStyle(font: summaryStyle.font, color: name.color) : name
-    let rowHeight = compact ? nameStyle.line + CGFloat(compactLines.count) * summaryStyle.line + 4 * scale : max(name.line, value.line)
+    // A dense dock already separates rows with padding. Avoid paying the full
+    // heading line spacing twice per operator when stacking the three panels.
+    let nameLine = dense ? ceil(nameStyle.font.pointSize * 1.3) : nameStyle.line
+    let valueLine = dense ? ceil(summaryStyle.font.pointSize * 1.3) : summaryStyle.line
+    let rowHeight = compact ? nameLine + CGFloat(compactLines.count) * valueLine + 4 * scale : max(name.line, value.line)
     let headerHeight = compact ? CGFloat(summaryLines.count) * summaryStyle.line : (rows.isEmpty || fields.isEmpty ? 0 : header.line)
     let dividerGap = rows.isEmpty ? 0 : 4 * scale
     let body = pad + headingHeight + headerHeight + dividerGap
@@ -363,13 +367,13 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
             let numberWidth = min(summaryStyle.width(numbers), inner * 0.72)
             availableName = max(0, inner - numberWidth - gap / 2)
             picture.text(numbers, NSRect(x: width - left - numberWidth, y: top, width: numberWidth,
-                         height: summaryStyle.line), summaryStyle.fitting(numbers, in: numberWidth), .right)
+                         height: nameLine), summaryStyle.fitting(numbers, in: numberWidth), .right)
         }
         picture.text(displayName(row), NSRect(x: left, y: top, width: compact ? availableName : nameWidth,
-                     height: compact ? nameStyle.line : rowHeight), rowActive ? nameStyle : mutedName)
+                     height: compact ? nameLine : rowHeight), rowActive ? nameStyle : mutedName)
         if compact {
             for (line, group) in compactLines.enumerated() {
-                let y = top + nameStyle.line + CGFloat(line) * summaryStyle.line
+                let y = top + nameLine + CGFloat(line) * valueLine
                 var right = width - left
                 for (index, field) in group.enumerated().reversed() {
                     let cell = overlayCell(row, field, suffix: false, useHealingShare: hpsOnly, totalHealing: teamHealing)
@@ -379,7 +383,7 @@ func overlayMeter(_ snapshot: LivePresentation, widget: OverlayWidget, chinese: 
                     let style = OverlayTextStyle(font: summaryStyle.font, color: color)
                     let cellWidth = index == 0 ? max(0, right - left) : min(inner * 0.48, style.width(text))
                     picture.text(text, NSRect(x: index == 0 ? left : right - cellWidth, y: y, width: cellWidth,
-                                 height: style.line), style.fitting(text, in: cellWidth), index == 0 ? .left : .right)
+                                 height: valueLine), style.fitting(text, in: cellWidth), index == 0 ? .left : .right)
                     right -= cellWidth + gap / 2
                 }
             }
@@ -567,7 +571,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let rowCount = max(1, axes.map { $0.series.count }.max() ?? 0)
     let legendSize = min(axis.font.pointSize, max(9 * scale, floor(plotHeight / Double(rowCount)) / 1.5))
     let legendStyle = OverlayTextStyle(font: NSFontManager.shared.convert(axis.font, toSize: legendSize), color: axis.color)
-    let legendLine = legendStyle.line, swatchW = 18 * scale
+    let legendLine = legendStyle.line, swatchW = (maxWidth == nil ? 18 : 12) * scale
     func label(_ line: OverlaySeries, _ group: CurveAxis) -> String {
         totalMode ? overlayLabel(requestedDual ? group.metric : "total", chinese: chinese) : line.name
     }
@@ -589,10 +593,8 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let plotWidth = below ? max(1, insideWidth - axesWidth) : preferredWidth
     let columnWidth = (insideWidth - gap) / 2
     // Preserve readable values and a useful name in very narrow external margins.
-    let stacked = below && dual && axes.indices.contains { i in
-        min(legendWidths[i], swatchW + gap + legendSize * 3 + valueWidths[i]) > columnWidth
-    }
-    let legendHeights = axes.map { Double($0.series.count + (below && dual ? 1 : 0)) * legendLine }
+    let stacked = below && dual && columnWidth < swatchW + gap + 8 * legendSize
+    let legendHeights = axes.map { Double($0.series.count + (stacked ? 1 : 0)) * legendLine }
     let legendHeight = stacked ? legendHeights.reduce(0, +) + gap : legendHeights.max() ?? 0
     let note = attributionNote(history.latest, chinese: chinese)
     let noteHeight = note == nil ? 0 : axis.line
@@ -648,7 +650,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
         }
         var top = below ? plot.maxY + belowPlotHeight + gap : plot.minY
         if stacked && i > 0 { top += legendHeights[0] + gap }
-        if below && dual {
+        if stacked {
             let side = overlayLabel(group.right ? "rightAxisShort" : "leftAxisShort", chinese: chinese)
             let text = "\(metricTitle) · \(side)"
             let style = OverlayTextStyle(font: legendStyle.font, color: accent)

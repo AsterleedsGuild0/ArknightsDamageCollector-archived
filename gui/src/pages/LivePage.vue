@@ -575,7 +575,9 @@ function buildTrendChart(mode: TrendMode) {
       segment.push({ seconds: point.seconds, x: xs[index], y });
     });
     finishSegment();
-    if (series.peak !== null || axes.length === 2) axis.series.push(series);
+    // A late contributor can have a total but no rate yet. Keep its legend
+    // entry on the active metric without inventing a sample or a peak.
+    axis.series.push(series);
   }
 
   return { start, end, midSeconds: (start + end) / 2, axes, plotLeft, plotRight, plotWidth, xs };
@@ -2286,7 +2288,7 @@ async function copyBattleSummary() {
 }
 
 .trend-legend {
-  width: clamp(8rem, 17cqw, 13rem);
+  width: clamp(10.5rem, 19cqw, 14rem);
   min-width: 0;
   font-size: 0.72rem;
   line-height: 1.4;
@@ -2314,6 +2316,7 @@ async function copyBattleSummary() {
 }
 
 .trend-legend-list {
+  container: legend / inline-size;
   max-height: 10rem;
   overflow-y: auto;
 }
@@ -2334,6 +2337,19 @@ async function copyBattleSummary() {
 
 .trend-value {
   text-align: right;
+}
+
+@container legend (max-width: 9rem) {
+  .trend-legend-item {
+    grid-template-columns: 20px minmax(0, 1fr);
+    row-gap: 0;
+  }
+
+  .trend-value {
+    grid-column: 2;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
 }
 
 @container trend (max-width: 46rem) {
