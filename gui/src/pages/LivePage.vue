@@ -512,17 +512,21 @@ function buildTrendChart(mode: TrendMode) {
       leftAxisTitle = 'HPS';
       leftAxisColor = hpsColor;
     }
-    defs = lines.map(({ id, name, rate, color }) => {
-      const right = hasDamage && rate === 'hps';
-      return {
-        id: `${rate}-${id}`,
-        label: right ? `${name} (HPS)` : name,
-        color,
-        axis: right ? 'right' : 'left',
-        dashed: right,
-        pick: (p) => p.operators[id]?.[rate] ?? null,
-      };
-    });
+    // Keep late contributors on every active axis, even before their first
+    // rate. Their legend shows a dash, without inventing a point or peak.
+    defs = lines
+      .filter(({ rate }) => (rate === 'hps' ? hasHealing : hasDamage))
+      .map(({ id, name, rate, color }) => {
+        const right = hasDamage && rate === 'hps';
+        return {
+          id: `${rate}-${id}`,
+          label: right ? `${name} (HPS)` : name,
+          color,
+          axis: right ? 'right' : 'left',
+          dashed: right,
+          pick: (p) => p.operators[id]?.[rate] ?? null,
+        };
+      });
   }
 
   let leftMax = 0;
@@ -598,7 +602,7 @@ function buildTrendChart(mode: TrendMode) {
         peak: plotted.length ? peak : null,
       };
     })
-    .filter((item) => item.points.length > 0 || (mode === 'operators' && dualAxis));
+    .filter((item) => mode === 'operators' || item.points.length > 0);
 
   if (series.length === 0) return null;
 
@@ -2398,7 +2402,17 @@ async function copyBattleSummary() {
 }
 
 .trend-legend .legend-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   min-width: 0;
+  row-gap: 0;
+}
+
+/* Keep the same row height when hovering replaces the peak with a sample. */
+.trend-legend .legend-item > :last-child {
+  grid-column: 2 / -1;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .trend-name {

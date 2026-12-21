@@ -233,8 +233,16 @@ func checkDocking(resources: URL, expect: (Bool, String) throws -> Void) throws 
     overlay.accept(sample)
     sample.gameSeconds = 90
     overlay.accept(sample)
+    let frames = panels.map { "\($0.title): visible=\($0.isVisible), frame=\($0.frame)" }
     try expect(panels.allSatisfy { $0.isVisible && $0.frame.minX == client.maxX + 6 && work.contains($0.frame) },
-               "The meter, chart and status remain outside during a full round")
+               "The meter, chart and status remain outside during a full round: client=\(client), work=\(work), \(frames)")
+    let chart = panels.first { $0.title == "Arknights · curve" }?.contentView as? OverlayCanvas
+    let labels = chart?.picture.operations.compactMap { op -> NSRect? in
+        guard case let .text(name, rect, _, _) = op, name.hasPrefix("Operator ") else { return nil }
+        return rect
+    } ?? []
+    try expect(labels.count == 24 && Set(labels.map(\.minY)).count == 12 && labels.allSatisfy { $0.width > 0 },
+               "Both compact legends keep all operator names in twelve rows: \(labels)")
     let rates = view.picture.operations.compactMap { operation -> String? in
         guard case .text(let text, let rect, let style, _) = operation,
               text.contains("HPS"), style.width(text) <= rect.width else { return nil }
