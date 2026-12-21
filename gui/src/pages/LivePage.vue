@@ -17,6 +17,7 @@ import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
 import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
+import { linePath, smoothingBucket, type LinePoint } from '../linePath';
 import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
 
 import { useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
@@ -371,6 +372,9 @@ const healingComposition = computed(() => {
   return top;
 });
 
+/** Sparklines are not hovered, so they smooth over buckets about this many units wide. */
+const SPARK_PITCH = 3;
+
 function buildSparkline(
   points: LiveTrendPoint[],
   pick: (point: LiveTrendPoint) => number | null,
@@ -389,14 +393,14 @@ function buildSparkline(
   const peak = Math.max(...validValues);
   const ceiling = Math.max(sharedCeiling ?? peak, 1);
 
-  const segments: { x: number; y: number }[][] = [];
-  let current: { x: number; y: number }[] = [];
+  const segments: LinePoint[][] = [];
+  let current: LinePoint[] = [];
   for (const point of points) {
     const val = pick(point);
     if (val !== null && Number.isFinite(val)) {
       const x = ((point.seconds - start) / span) * width;
       const y = height - padY - (Math.max(0, val) / ceiling) * usableHeight;
-      current.push({ x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) });
+      current.push({ seconds: point.seconds, x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) });
     } else if (current.length > 0) {
       segments.push(current);
       current = [];
@@ -404,12 +408,13 @@ function buildSparkline(
   }
   if (current.length > 0) segments.push(current);
 
+  const bucket = smoothingBucket(span, width, SPARK_PITCH);
   const strokes: string[] = [];
   const areas: string[] = [];
   let dot: { x: number; y: number } | null = null;
   for (const seg of segments) {
     if (seg.length >= 2) {
-      const d = seg.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`).join(' ');
+      const d = linePath(seg, bucket);
       strokes.push(d);
       const first = seg[0];
       const last = seg[seg.length - 1];
@@ -573,9 +578,9 @@ function buildTrendChart(mode: TrendMode) {
   const series: TrendSeries[] = defs
     .map((def) => {
       const ceiling = def.axis === 'right' && rightCeiling !== null ? rightCeiling : leftCeiling;
-      const segments: { x: number; y: number }[][] = [];
+      const segments: LinePoint[][] = [];
       const plotted: { index: number; x: number; y: number; value: number }[] = [];
-      let current: { x: number; y: number }[] = [];
+      let current: LinePoint[] = [];
       let peak = 0;
       points.forEach((point, index) => {
         const val = def.pick(point);
@@ -585,7 +590,7 @@ function buildTrendChart(mode: TrendMode) {
           const y = PLOT_BOTTOM - (Math.max(0, val) / ceiling) * PLOT_HEIGHT;
           const rx = Number(x.toFixed(1));
           const ry = Number(y.toFixed(1));
-          current.push({ x: rx, y: ry });
+          current.push({ seconds: point.seconds, x: rx, y: ry });
           plotted.push({ index, x: rx, y: ry, value: val });
         } else if (current.length > 0) {
           segments.push(current);
@@ -597,7 +602,8 @@ function buildTrendChart(mode: TrendMode) {
       const areas: string[] = [];
       for (const seg of segments) {
         if (seg.length >= 2) {
-          const d = seg.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x} ${pt.y}`).join(' ');
+          // Hovered points mark samples, so the line runs through every one.
+          const d = linePath(seg);
           strokes.push(d);
           if (def.areaFill) {
             areas.push(

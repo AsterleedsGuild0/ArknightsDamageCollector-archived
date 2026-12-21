@@ -381,6 +381,16 @@ function choosePreset(value: OverlayPreset | null) {
               :field="key"
               :label="t(`widgets.${key}`)"
             />
+            <v-switch
+              v-if="!live.isMacos"
+              v-model="widget.smooth"
+              :label="t('widgets.smooth')"
+              :hint="t('widgets.smoothHint')"
+              persistent-hint
+              density="compact"
+              color="primary"
+              class="mb-2"
+            />
             <fieldset class="border-0 my-3">
               <legend class="text-label-large mb-2">{{ t('widgets.palette') }}</legend>
               <div class="d-flex flex-wrap ga-2">

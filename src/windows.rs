@@ -164,6 +164,12 @@ impl Game {
     pub(crate) fn image(&self) -> Image {
         self.image
     }
+
+    /// Through the read handle: costs one wineserver call, while a process snapshot under
+    /// Proton costs about 3 ms of wineserver time.
+    pub(crate) fn running(&self) -> io::Result<bool> {
+        process_running(&self.process)
+    }
 }
 
 impl Memory for Game {

@@ -266,6 +266,8 @@ const en = {
     width: 'Chart width (px)',
     height: 'Chart height (px)',
     lineWidth: 'Line width (px)',
+    smooth: 'Smooth lines',
+    smoothHint: 'Curves through the average of each short span of game time, without sudden jumps',
     palette: 'Line colors',
     line: 'Line {number}',
     offsetY: 'Extra height above the operator (px)',

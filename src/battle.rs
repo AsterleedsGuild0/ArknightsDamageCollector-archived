@@ -2,8 +2,7 @@ mod garrison;
 
 use crate::protocol::{CameraPose, MAX_SAMPLE_GAP_SECONDS, Phase, board_key};
 use garrison::{Engagement, Local, View};
-use std::collections::{BTreeMap, btree_map::Entry};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,12 +56,16 @@ const TILE_DATA: u64 = 80;
 const HEIGHT_TYPE: u64 = 24;
 const MAX_UNITS: u64 = 1024;
 const MAX_MAP_SIDE: u64 = 128;
-const MAP_HASH_CHUNK: usize = 16 * 1024;
 const MAX_LEVEL: usize = 160;
+/// Parents followed when checking that a class derives from another.
+const MAX_DERIVATION: usize = 8;
 /// `CameraController` TypeInfo, active Unity camera and cached render pose.
 const CAMERA_RVA: u64 = 0x8cffe50;
 const ACTIVE_CAMERA: u64 = 0x18;
 const CAMERA_POSE: u64 = 0xd8;
+/// `BattleController` up to `LEVEL_ID`: its identity and the references its derivations
+/// follow, in one read.
+const CONTROLLER_FIELDS: usize = LEVEL_ID as usize + 8;
 
 pub(crate) trait Memory {
     fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()>;
@@ -92,6 +95,19 @@ pub(crate) enum Snapshot {
     Live(Frame),
     /// Counters were valid, but the local view was lost during the later placement read.
     Interrupted(Frame),
+    /// The game updated the battle clock or a collection while it was being read (see `torn`).
+    /// Nothing was observed or invalidated: drop the read like a missed poll.
+    Skipped,
+}
+
+/// IL2CPP classes live as long as the process and never change their names. Whether a class
+/// pointer has a name is checked once; later objects of that class cost one read, not four.
+/// Type metadata links (a TypeInfo slot, a class's parent and static storage) never change
+/// once set, so each is read until it holds a value.
+#[derive(Default)]
+struct Classes {
+    names: Mutex<HashMap<(u64, &'static str, &'static str), bool>>,
+    links: Mutex<HashMap<u64, u64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,49 +125,36 @@ struct CounterSource {
     rows: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct MapSource {
-    level_id: u64,
-    map: u64,
-    grid: u64,
-    tiles: u64,
-    size: (u64, u64),
-    tile_count: u64,
-    layout: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Deployments {
-    manager: u64,
-    characters: u64,
-    items: u64,
-    placed: u32,
-    bindings: u64,
-}
-
+/// A board and what it relies on: the deployments, whose change is a torn read, and the map,
+/// its source and the card index, whose change leaves the board out.
 struct Placement {
     board: Board,
-    map: MapSource,
-    deployments: Deployments,
+    deployments: Vec<Record>,
+    sources: Vec<Record>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CameraScope {
     root: u64,
     identity: Identity,
+    /// The rest of the verified battle: its type links, mode class, clock storage and state.
+    class: u64,
+    parent: u64,
+    singleton: u64,
+    mode_class: u64,
     statics: u64,
+    state: u32,
     side: u32,
     local: Local,
-    counters: CounterSource,
-    map: MapSource,
-    deployments: Deployments,
     round: u64,
     key: u64,
 }
 
-/// A nonempty placement verified by statistics. Contains no pose and owns no memory handle.
+/// A nonempty placement verified by statistics, which re-verify ownership and the formation
+/// at every poll and replace or revoke the target. Contains no pose and owns no memory handle.
 pub(crate) struct CameraTarget {
     scope: CameraScope,
+    classes: Arc<Classes>,
     // Statistics and camera checks can finish out of order. Keep both clocks monotonic
     // without replacing the target or invalidating the pose on each forward tick.
     // Taking the floor permanently revokes this target, including in-flight reads.
@@ -175,44 +178,41 @@ impl CameraTarget {
         let root = image.battle_root()?;
         let scope = &self.scope;
         require(root == scope.root, "camera battle image changed")?;
-        let reader = Reader(memory);
-        let battle = reader
-            .battle(root)?
-            .ok_or_else(|| invalid("camera battle unavailable"))?;
+        let reader = Reader {
+            memory,
+            classes: &self.classes,
+            session: None,
+        };
         let (frame, time) = self
             .floor
             .lock()
             .unwrap()
             .ok_or_else(|| invalid("camera target revoked"))?;
+        // The clock before the pose: the final check rejects a rewind during this read too.
+        let tick = reader.bytes::<12>(scope.statics, CLOCK)?;
         require(
-            battle.identity == scope.identity
-                && battle.statics == scope.statics
-                && battle.side == scope.side
-                && battle.frame() >= frame
-                && battle.time() >= time,
+            word32(&tick) >= frame && word64(&tick[4..]) as i64 >= time,
             "camera battle changed",
         )?;
-        let controller = battle.identity.controller;
-        let check_view = || {
-            require(
-                reader.phase(&battle)? == View::Local(scope.local)
-                    && reader.counter_source(controller)? == Some(scope.counters),
-                "camera ownership changed",
-            )?;
-            reader.check_map(controller, scope.map)
+        let battle = Battle {
+            root,
+            class: scope.class,
+            parent: scope.parent,
+            singleton: scope.singleton,
+            identity: scope.identity,
+            mode_class: scope.mode_class,
+            statics: scope.statics,
+            tick,
+            state: scope.state,
+            side: scope.side,
         };
-        // Check the local bindings without reading a damage row or locating any tile on the
-        // grid. Recheck even after a failed pose: the fixed fallback also requires ownership.
-        let check_deployments = || {
-            require(
-                reader.deployments(&battle, &scope.local, |_, _, _| {})? == scope.deployments,
-                "camera deployments changed",
-            )
-        };
+        // Between statistics polls, a switch of the viewed seat or of the garrison state must
+        // still hide the labels at once. Check around the pose, even after a failed one: the
+        // fixed fallback also requires the local view. The battle's identity, side and clock
+        // are checked once, after the pose.
+        let check_view = || require(reader.same_view(&scope.local)?, "camera view changed");
         check_view()?;
-        check_deployments()?;
         let pose = reader.camera(image).ok();
-        check_deployments()?;
         check_view()?;
         // A forward tick is normal, including during this read. A rewind is not.
         let (frame, time) = reader.checked_clock(&battle)?;
@@ -230,6 +230,8 @@ impl CameraTarget {
 }
 
 struct Tracking {
+    // The engagement that supplied the counters. An empty settlement can
+    // advance the HUD without proving that its next table belongs to us.
     id: Engagement,
     identity: Identity,
     side: u32,
@@ -237,7 +239,7 @@ struct Tracking {
     frame: u32,
     time: i64,
     sampled: Instant,
-    ended: bool,
+    settled_at: Option<Engagement>,
     estimated: bool,
     counters: BTreeMap<String, OperatorDamage>,
 }
@@ -266,6 +268,22 @@ pub(crate) struct Decoder {
     camera_target: Option<Arc<CameraTarget>>,
     // While no target is active, retain the last verified (round, frame, time).
     detached_clock: Option<(u64, u32, i64)>,
+    classes: Arc<Classes>,
+    plan: FetchPlan,
+    /// The singleton store slot that held the garrison manager in the previous sample.
+    manager_slot: Option<u64>,
+    /// The keys of the counter rows the previous sample read.
+    row_keys: Option<RowKeys>,
+}
+
+/// The keys of a counter row list as last read: each row's key string object and its key, if
+/// it names an operator. A list whose head (with its version) and rows are unchanged was not
+/// modified since, so its rows kept the same immutable strings alive: the keys still hold.
+struct RowKeys {
+    rows: u64,
+    head: [u8; 16],
+    entries: Vec<u8>,
+    keys: Vec<(u64, Option<String>)>,
 }
 
 impl Decoder {
@@ -294,8 +312,23 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let result = self.read(memory, image, inline_camera, &mut verified);
-        self.update_target(verified);
+        let session = Session {
+            fetched: Session::fetch(memory, &self.plan.view).into(),
+            manager_slot: self.manager_slot.into(),
+            row_keys: self.row_keys.take().into(),
+            ..Session::default()
+        };
+        let result = match self.read(memory, &session, image, inline_camera, &mut verified) {
+            Err(error) if torn(&error) => Ok(Snapshot::Skipped),
+            result => result,
+        };
+        self.manager_slot = session.manager_slot.get();
+        self.row_keys = session.row_keys.take();
+        self.plan = session.plan();
+        // The camera reader verifies its own target; a skipped read neither confirms nor revokes it.
+        if !matches!(result, Ok(Snapshot::Skipped)) {
+            self.update_target(verified);
+        }
         if result.is_err() {
             self.interrupted = true;
         }
@@ -328,6 +361,7 @@ impl Decoder {
             };
             self.camera_target = Some(Arc::new(CameraTarget {
                 scope,
+                classes: Arc::clone(&self.classes),
                 floor: Mutex::new(Some(floor)),
             }));
         }
@@ -338,7 +372,8 @@ impl Decoder {
     fn interrupt(&mut self, battle: &Battle, id: Option<Engagement>) {
         self.interrupted = true;
         if self.tracking.as_ref().is_some_and(|last| {
-            last.identity != battle.identity || id.is_some_and(|id| id != last.id)
+            last.identity != battle.identity
+                || id.is_some_and(|id| id != last.settled_at.unwrap_or(last.id))
         }) {
             self.tracking = None;
         }
@@ -351,7 +386,7 @@ impl Decoder {
         let Some(last) = self.tracking.as_mut() else {
             return Snapshot::State(Phase::Settling);
         };
-        last.ended = true;
+        last.settled_at.get_or_insert(last.id);
         Snapshot::Live(Frame {
             round_marker: self.round,
             frame: last.frame,
@@ -366,27 +401,83 @@ impl Decoder {
     fn read(
         &mut self,
         memory: &impl Memory,
+        session: &Session,
         image: Image,
         inline_camera: bool,
         verified: &mut Option<(CameraScope, u32, i64)>,
     ) -> io::Result<Snapshot> {
-        let reader = Reader(memory);
-        let Some(battle) = reader.battle(image.battle_root()?)? else {
+        // First reads may be served by the session; rechecks always read memory.
+        let first = Reader {
+            memory,
+            classes: &self.classes,
+            session: Some(session),
+        };
+        let reader = Reader {
+            memory,
+            classes: &self.classes,
+            session: None,
+        };
+        let Some((battle, refs)) = first.battle(image.battle_root()?)? else {
             self.tracking = None;
             return Ok(Snapshot::Waiting);
         };
-        let view = reader.phase(&battle)?;
-        let same_tick = || {
-            require(reader.phase(&battle)? == view, "garrison view changed")?;
-            reader.same_tick(&battle)
+        let from = session.log.borrow().len();
+        let mut collections = Vec::new();
+        let view = first.deferring(&mut collections, COLLECTIONS_CHANGED, |held| {
+            first.phase(&battle, held)
+        })?;
+        let viewed = session.records(from);
+        let identity = battle.held();
+        let trace = Trace(spans(viewed.iter()));
+        let identity_trace = Trace(spans(identity.iter()));
+        let collections = Trace(spans(collections.iter()));
+        // A recheck compares the battle's identity, the bytes the view was derived from and,
+        // for counters, their source in one joined pass. Unchanged, they hold what the exact
+        // checks verify; only a change takes those, in order. A collection the view was read
+        // through that changed makes it a torn read. The view is a function of its bytes, so
+        // only changed bytes need the full derivation, which may still find the same view.
+        // Then the clock tells a forward tick (`Ok(false)`) from a rewind.
+        let tick = || Ok(reader.clock(&battle)? == (battle.frame(), battle.time()));
+        let check = |joined: &Trace, source: Option<&Trace>| {
+            // Only a poll that reads counters passes their source.
+            let counted = source.is_some();
+            if !reader.unchanged(joined)? {
+                stable(reader.unchanged(&collections)?, COLLECTIONS_CHANGED)?;
+                if let Some(source) = source {
+                    require(reader.unchanged(source)?, "counter source changed")?;
+                }
+                if !reader.unchanged(&trace)? {
+                    let again = reader.holding(&mut Vec::new(), COLLECTIONS_CHANGED, |held| {
+                        reader.phase(&battle, held)
+                    })?;
+                    // The battle ending during this read is the game moving on, like a clock
+                    // tick: the next poll reads its end. Any other change of view is not.
+                    stable(!again.ends(&view), "battle ended while reading")?;
+                    // A status-only poll attributes nothing: the game moving on to another
+                    // state or battle during it leaves nothing to reject, and the next poll
+                    // reads where it went.
+                    stable(again == view || counted, "garrison state moved on")?;
+                    require(again == view, "garrison view changed")?;
+                }
+                let same = reader.unchanged(&identity_trace)?;
+                stable(same || counted, "battle moved on")?;
+                require(same, "battle changed while reading")?;
+            }
+            tick()
         };
-        let recheck_view = || require(same_tick()?, "battle clock advanced");
+        let state_trace = Trace(spans(viewed.iter().chain(&identity)));
+        let recheck_view = || stable(check(&state_trace, None)?, "battle clock advanced");
         let (id, ended) = match &view {
             View::State(phase) => {
                 recheck_view()?;
                 match phase {
                     Phase::Settling => return Ok(self.settle(&battle, None)),
                     Phase::Paused => {}
+                    // PRELOAD and BEGIN cannot establish a new baseline. Keep the
+                    // ended table for comparison when joint defense reaches MAIN.
+                    Phase::Starting => {
+                        self.tracking = self.tracking.take().filter(|t| t.settled_at.is_some())
+                    }
                     Phase::Waiting => self.interrupt(&battle, None),
                     _ => self.tracking = None,
                 }
@@ -403,7 +494,10 @@ impl Decoder {
         let frame = battle.frame();
         let time = battle.time();
         let previous = self.tracking.as_ref().filter(|last| {
-            last.id == id
+            // An ended group is not followed into the next HUD round: its table is no
+            // longer trusted there.
+            last.settled_at
+                .map_or_else(|| id.continues(last.id), |end| end == id)
                 && last.identity == battle.identity
                 && (last.side == battle.side || matches!(view, View::Finished(_)))
                 && frame >= last.frame
@@ -414,34 +508,34 @@ impl Decoder {
             recheck_view()?;
             return Ok(self.settle(&battle, Some(id)));
         }
-        if !ended && previous.is_some_and(|last| last.ended) {
+        if !ended && previous.is_some_and(|last| last.settled_at.is_some()) {
             recheck_view()?;
             return Ok(Snapshot::State(Phase::Settling));
         }
 
         // A vanished side at END is evidence for carry-forward only. Do not follow
         // a logger which may already be filtering for a different player.
+        let controller = battle.identity.controller;
+        let mut derived = Vec::new();
         let source = match view {
-            View::Local(_) => reader.counter_source(battle.identity.controller)?,
+            View::Local(_) => {
+                session.begin_local(memory, &self.plan.local);
+                first.counter_source(controller, refs.logger, &mut derived)?
+            }
             _ => None,
         };
-        let recheck = || {
-            if matches!(view, View::Local(_)) {
-                require(
-                    reader.counter_source(battle.identity.controller)? == source,
-                    "counter source changed",
-                )?;
-            }
-            same_tick()
-        };
+        let source_trace = Trace(spans(derived.iter()));
+        let joined = Trace(spans(viewed.iter().chain(&identity).chain(&derived)));
+        let recheck = || check(&joined, Some(&source_trace));
         let table = source.filter(|s| s.rows != 0);
+        let mut keys = Vec::new();
         let operators = match table {
             Some(s) if !ended || previous.is_some_and(|last| last.source == Some(s)) => {
-                reader.operators(s.rows)?
+                first.operators(s.rows, &mut keys)?
             }
             _ => BTreeMap::new(),
         };
-        require(recheck()?, "battle clock advanced")?;
+        stable(recheck()?, "battle clock advanced")?;
         if ended && operators.is_empty() {
             // Carry the original quality, but a later correction spans the lost side.
             if matches!(view, View::Finished(_)) {
@@ -451,7 +545,8 @@ impl Decoder {
                 .tracking
                 .as_mut()
                 .expect("settlement requires a known battle");
-            last.ended = true;
+            // Match later corrections here, but do not relabel the carried counters.
+            last.settled_at = Some(id);
             return Ok(Snapshot::Live(Frame {
                 round_marker: self.round,
                 frame,
@@ -466,18 +561,133 @@ impl Decoder {
             self.interrupted = true;
             return Ok(Snapshot::Waiting);
         }
-
-        let previous = previous.filter(|last| {
-            ended || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
-        });
-        let continuing = previous.is_some();
-        if !continuing {
-            self.round = self
-                .round
-                .checked_add(1)
-                .ok_or_else(|| invalid("round marker overflow"))?;
+        // A joint defense starts on the table its battle ended with, about a poll before the
+        // game clears it: the same rows with the ended group's exact counters are not this
+        // engagement's. A restart of the same engagement is a new group as before.
+        if previous.is_none()
+            && !ended
+            && !operators.is_empty()
+            && self.tracking.as_ref().is_some_and(|last| {
+                last.settled_at.is_some_and(|end| end != id)
+                    && last.source == table
+                    && last.counters == operators
+            })
+        {
+            return Ok(Snapshot::State(Phase::Starting));
         }
 
+        let previous = previous.filter(|last| {
+            (ended && last.id == id)
+                || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
+        });
+        // A reset cannot establish cross-HUD continuity. Keep a confirmed
+        // empty end eligible for a later correction, but retire a superseded live group.
+        if ended && previous.is_none() {
+            self.tracking = self.tracking.take().filter(|t| t.settled_at.is_some());
+            return Ok(Snapshot::State(Phase::Settling));
+        }
+        let continuing = previous.is_some();
+        let round = if continuing {
+            self.round
+        } else {
+            self.round
+                .checked_add(1)
+                .ok_or_else(|| invalid("round marker overflow"))?
+        };
+
+        // Read the tiles before committing this poll: a torn placement skips the whole poll,
+        // so a frame never loses its board to a torn read. Losing ownership keeps the counters,
+        // which passed their own recheck, but breaks the interval after this frame.
+        let mut lost = false;
+        let board = if let View::Local(local) = &view
+            && table.is_some()
+            && !ended
+            && !operators.is_empty()
+        {
+            // An unavailable board can coincide with a view switch, which the recheck reports.
+            let placement = match first.board(&battle, &refs, local, &keys) {
+                Ok(Some(mut placement)) => {
+                    if inline_camera && !placement.board.units.is_empty() {
+                        placement.board.camera = first.camera(image).ok();
+                    }
+                    Ok(Some(placement))
+                }
+                Err(error) if torn(&error) => Err(error),
+                _ => Ok(None),
+            };
+            // What the placement relies on joins the final recheck's pass. Only a change takes
+            // its exact checks: changed deployments are a torn read, a changed map, map source
+            // or card index leaves the board out.
+            let (placement, same) = match placement {
+                Ok(Some(placement)) => {
+                    let all = Trace(spans(
+                        viewed
+                            .iter()
+                            .chain(&identity)
+                            .chain(&derived)
+                            .chain(&placement.deployments)
+                            .chain(&placement.sources),
+                    ));
+                    if reader.unchanged(&all).unwrap_or(false) {
+                        (Ok(Some(placement)), tick())
+                    } else {
+                        let placement = match reader.still(&placement.deployments) {
+                            Ok(still) => stable(still, "units changed while reading").map(|()| {
+                                reader
+                                    .still(&placement.sources)
+                                    .unwrap_or(false)
+                                    .then_some(placement)
+                            }),
+                            Err(_) => Ok(None),
+                        };
+                        (placement, recheck())
+                    }
+                }
+                placement => (placement, recheck()),
+            };
+            // The counters passed their own recheck within their tick. A forward tick during
+            // placement changes neither them nor a placement whose every read held still, so
+            // only a rewind (an error of the clock read) rejects here.
+            match (same.map(|_forward| ()), placement) {
+                (Err(error), _) if !torn(&error) => {
+                    lost = true;
+                    None
+                }
+                (Err(error), _) | (_, Err(error)) => return Err(error),
+                (Ok(()), Ok(placement)) => placement.map(|Placement { board, .. }| {
+                    if !inline_camera && !board.units.is_empty() {
+                        let scope = CameraScope {
+                            root: battle.root,
+                            identity: battle.identity,
+                            class: battle.class,
+                            parent: battle.parent,
+                            singleton: battle.singleton,
+                            mode_class: battle.mode_class,
+                            statics: battle.statics,
+                            state: battle.state,
+                            side: battle.side,
+                            local: *local,
+                            round,
+                            key: board_key(
+                                &board.level,
+                                board.width,
+                                board.height,
+                                board
+                                    .units
+                                    .iter()
+                                    .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
+                            ),
+                        };
+                        *verified = Some((scope, frame, time));
+                    }
+                    board
+                }),
+            }
+        } else {
+            None
+        };
+
+        self.round = round;
         // Only an observed empty local table proves a clean baseline. A missing
         // pointer is not an empty table. Sampling is best effort, not an event log.
         let sampled = Instant::now();
@@ -489,19 +699,21 @@ impl Decoder {
                         || time - last.time > (MAX_SAMPLE_GAP_SECONDS * SECOND as f64) as i64
                         || sampled.duration_since(last.sampled) > Duration::from_secs(2)
                 }));
-        self.interrupted = false;
-        // The frame moves to the recorder. Reuse the decoder's keys between polls.
+        self.interrupted = lost;
+        // The frame moves to the recorder. Reuse the decoder's keys between polls. An ended
+        // group keeps its counters to recognize its table under the next engagement.
         let mut counters = BTreeMap::new();
-        if !ended {
-            if continuing && let Some(last) = self.tracking.take() {
-                counters = last.counters;
-            }
-            for (key, value) in &operators {
-                if let Some(old) = counters.get_mut(key) {
-                    old.clone_from(value);
-                } else {
-                    counters.insert(key.clone(), value.clone());
-                }
+        if continuing && let Some(last) = self.tracking.take() {
+            counters = last.counters;
+        }
+        if ended {
+            counters.retain(|key, _| operators.contains_key(key));
+        }
+        for (key, value) in &operators {
+            if let Some(old) = counters.get_mut(key) {
+                old.clone_from(value);
+            } else {
+                counters.insert(key.clone(), value.clone());
             }
         }
         self.tracking = Some(Tracking {
@@ -512,70 +724,12 @@ impl Decoder {
             frame,
             time,
             sampled,
-            ended,
+            settled_at: ended.then_some(id),
             estimated,
             counters,
         });
-        // The counters already passed a strict recheck. A later tick only makes the
-        // tiles stale; losing ownership also breaks the interval after this frame.
-        let board = if let (View::Local(local), Some(counters)) = (&view, table)
-            && !ended
-            && !operators.is_empty()
-        {
-            // An unavailable board can coincide with a view switch.
-            let mut placement = reader.board(&battle, local).ok().flatten();
-            if inline_camera
-                && let Some(placement) = &mut placement
-                && !placement.board.units.is_empty()
-            {
-                placement.board.camera = reader.camera(image).ok();
-            }
-            let placement =
-                placement.filter(|p| reader.check_map(battle.identity.controller, p.map).is_ok());
-            match recheck() {
-                Ok(true) => placement.map(
-                    |Placement {
-                         board,
-                         map,
-                         deployments,
-                     }| {
-                        if !inline_camera && !board.units.is_empty() {
-                            let scope = CameraScope {
-                                root: battle.root,
-                                identity: battle.identity,
-                                statics: battle.statics,
-                                side: battle.side,
-                                local: *local,
-                                counters,
-                                map,
-                                deployments,
-                                round: self.round,
-                                key: board_key(
-                                    &board.level,
-                                    board.width,
-                                    board.height,
-                                    board
-                                        .units
-                                        .iter()
-                                        .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
-                                ),
-                            };
-                            *verified = Some((scope, frame, time));
-                        }
-                        board
-                    },
-                ),
-                Ok(false) => None,
-                Err(_) => {
-                    self.interrupted = true;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let frame = Frame {
-            round_marker: self.round,
+            round_marker: round,
             frame,
             game_seconds: time as f64 / SECOND as f64,
             ended,
@@ -583,12 +737,22 @@ impl Decoder {
             operators,
             board,
         };
-        Ok(if self.interrupted {
+        Ok(if lost {
             Snapshot::Interrupted(frame)
         } else {
             Snapshot::Live(frame)
         })
     }
+}
+
+const COLLECTIONS_CHANGED: &str = "garrison collections changed while reading";
+
+/// The controller's references, read with its identity. Rechecks read them again.
+struct ControllerRefs {
+    logger: u64,
+    map: u64,
+    units: u64,
+    level_id: u64,
 }
 
 struct Battle {
@@ -605,6 +769,28 @@ struct Battle {
 }
 
 impl Battle {
+    /// What `checked_clock` verifies of the battle's identity, as held reads: the singleton
+    /// slot, the controller's identity fields and the game mode's class. Its type links are
+    /// cached and never change.
+    fn held(&self) -> Vec<Record> {
+        let Identity {
+            controller,
+            native,
+            level,
+            mode,
+        } = self.identity;
+        vec![
+            Record::u64(self.singleton, controller),
+            Record::u64(controller, self.class),
+            Record::u64(controller + NATIVE, native),
+            Record::u32(controller + PLAYER_SIDE, self.side),
+            Record::u64(controller + LEVEL, level),
+            Record::u64(controller + GAME_MODE, mode),
+            Record::u32(controller + STATE, self.state),
+            Record::u64(mode, self.mode_class),
+        ]
+    }
+
     fn frame(&self) -> u32 {
         word32(&self.tick)
     }
@@ -617,22 +803,201 @@ impl Battle {
 struct List {
     head: [u8; 16],
     items: u64,
-    count: usize,
-    capacity: u64,
 }
 
-struct Reader<'a, M>(&'a M);
+impl List {
+    /// The head and live rows of the list at `object`, to be compared again with other held
+    /// reads: the head names the same backing array, whose length cannot change, and every
+    /// modification through the list bumps the version it holds.
+    fn hold(&self, object: u64, rows: &[u8], held: &mut Vec<Record>) {
+        held.push(Record {
+            address: object + LIST_HEAD,
+            bytes: self.head.to_vec(),
+        });
+        if !rows.is_empty() {
+            held.push(Record {
+                address: self.items + ARRAY_DATA,
+                bytes: rows.to_vec(),
+            });
+        }
+    }
+}
+
+const LIST: (&str, &str) = ("List`1", "System.Collections.Generic");
+const PAIR_LIST: (&str, &str) = ("ListDict`2", "Torappu");
+const PAIRS: (&str, &str) = ("KeyValuePair`2[]", "System.Collections.Generic");
+
+struct Reader<'a, M> {
+    memory: &'a M,
+    classes: &'a Classes,
+    session: Option<&'a Session>,
+}
+
+/// One read and the bytes it returned.
+#[derive(Clone)]
+struct Record {
+    address: u64,
+    bytes: Vec<u8>,
+}
+
+impl Record {
+    fn u64(address: u64, value: u64) -> Self {
+        Self {
+            address,
+            bytes: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    fn u32(address: u64, value: u32) -> Self {
+        Self {
+            address,
+            bytes: value.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// `len` bytes at `offset` of `fields`, which were read from `object`.
+    fn field(object: u64, fields: &[u8], offset: u64, len: usize) -> Self {
+        Self {
+            address: object + offset,
+            bytes: fields[offset as usize..][..len].to_vec(),
+        }
+    }
+}
+
+/// Reads close together taken again at once, possibly of different objects.
+struct Span {
+    start: u64,
+    len: usize,
+    parts: Vec<(usize, Vec<u8>)>,
+}
+
+/// A span this short touches at most two pages, the first holding its first read and the last
+/// its last one, so reading the bytes between reads never touches an unmapped page. Reads that
+/// touch or overlap leave no bytes between them and join at any length.
+const SPAN_LIMIT: u64 = 4096;
+
+fn spans<'r>(records: impl Iterator<Item = &'r Record>) -> Vec<Span> {
+    let mut records: Vec<_> = records.collect();
+    records.sort_by_key(|record| record.address);
+    let mut spans: Vec<Span> = Vec::new();
+    for record in records {
+        let start = record.address;
+        let end = start + record.bytes.len() as u64;
+        match spans.last_mut() {
+            Some(span)
+                if start <= span.start + span.len as u64
+                    || end.max(span.start + span.len as u64) - span.start <= SPAN_LIMIT =>
+            {
+                span.len = span.len.max((end - span.start) as usize);
+                span.parts
+                    .push(((start - span.start) as usize, record.bytes.clone()));
+            }
+            _ => spans.push(Span {
+                start,
+                len: record.bytes.len(),
+                parts: vec![(0, record.bytes.clone())],
+            }),
+        }
+    }
+    spans
+}
+
+/// The bytes a derivation was read from, to be compared again in one read per span.
+struct Trace(Vec<Span>);
+
+struct Fetched {
+    start: u64,
+    bytes: Vec<u8>,
+    served: Vec<bool>,
+}
+
+/// Never join a view read with data that requires a verified local seat.
+#[derive(Default)]
+struct FetchPlan {
+    view: Vec<(u64, usize)>,
+    local: Vec<(u64, usize)>,
+}
+
+/// Each phase fetches the corresponding spans from the previous poll. Each
+/// byte serves at most one first read. Rechecks always go to memory.
+#[derive(Default)]
+struct Session {
+    fetched: std::cell::RefCell<Vec<Fetched>>,
+    log: std::cell::RefCell<Vec<Record>>,
+    local_from: std::cell::Cell<Option<usize>>,
+    /// The singleton store slot to look for the garrison manager first, then where it was.
+    manager_slot: std::cell::Cell<Option<u64>>,
+    /// The previous sample's row keys, then this sample's.
+    row_keys: std::cell::RefCell<Option<RowKeys>>,
+}
+
+impl Session {
+    fn fetch(memory: &impl Memory, plan: &[(u64, usize)]) -> Vec<Fetched> {
+        plan.iter()
+            .filter_map(|&(start, len)| {
+                let mut bytes = vec![0; len];
+                memory.read(start, &mut bytes).ok()?;
+                Some(Fetched {
+                    start,
+                    bytes,
+                    served: vec![false; len],
+                })
+            })
+            .collect()
+    }
+
+    fn begin_local(&self, memory: &impl Memory, plan: &[(u64, usize)]) {
+        self.local_from.set(Some(self.log.borrow().len()));
+        *self.fetched.borrow_mut() = Self::fetch(memory, plan);
+    }
+
+    fn serve(&self, address: u64, buffer: &mut [u8]) -> bool {
+        let mut fetched = self.fetched.borrow_mut();
+        let i = fetched.partition_point(|span| span.start <= address);
+        let Some(span) = i.checked_sub(1).map(|i| &mut fetched[i]) else {
+            return false;
+        };
+        let from = (address - span.start) as usize;
+        let to = from + buffer.len();
+        if to > span.bytes.len() || span.served[from..to].contains(&true) {
+            return false;
+        }
+        buffer.copy_from_slice(&span.bytes[from..to]);
+        span.served[from..to].fill(true);
+        true
+    }
+
+    /// The reads logged since `from`.
+    fn records(&self, from: usize) -> Vec<Record> {
+        self.log.borrow()[from..].to_vec()
+    }
+
+    fn plan(self) -> FetchPlan {
+        let log = self.log.into_inner();
+        let (view, local) = log.split_at(self.local_from.get().unwrap_or(log.len()));
+        let ranges = |records: &[Record]| {
+            spans(records.iter())
+                .into_iter()
+                .map(|span| (span.start, span.len))
+                .collect()
+        };
+        FetchPlan {
+            view: ranges(view),
+            local: ranges(local),
+        }
+    }
+}
 
 impl<M: Memory> Reader<'_, M> {
-    fn battle(&self, root: u64) -> io::Result<Option<Battle>> {
-        let class = self.ptr(root, 0)?;
+    fn battle(&self, root: u64) -> io::Result<Option<(Battle, ControllerRefs)>> {
+        let class = self.link(root, 0)?;
         if class == LAZY_ROOT {
             return Ok(None);
         }
         self.class(class, "BattleController", "Torappu.Battle")?;
-        let parent = self.ptr(class, CLASS_PARENT)?;
+        let (parent, statics) = self.class_links(class)?;
         self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
-        let singleton = self.ptr(parent, STATIC_FIELDS)?;
+        let singleton = self.link(parent, STATIC_FIELDS)?;
         if singleton == 0 {
             return Ok(None);
         }
@@ -642,11 +1007,13 @@ impl<M: Memory> Reader<'_, M> {
             return Ok(None);
         }
         require(pointer(controller), "invalid controller")?;
-        require(
-            self.ptr(controller, 0)? == class,
-            "controller class differs from root",
-        )?;
-        let mode = self.ptr(controller, GAME_MODE)?;
+        let fields = self.bytes::<CONTROLLER_FIELDS>(controller, 0)?;
+        // While the battle scene is replaced between rounds, the slot keeps pointing for about a
+        // second at memory that no longer holds a controller: there is no battle to read yet.
+        if word64(&fields) != class {
+            return Ok(None);
+        }
+        let mode = field64(&fields, GAME_MODE);
         if mode == 0 {
             return Ok(None);
         }
@@ -655,14 +1022,13 @@ impl<M: Memory> Reader<'_, M> {
         if !self.class_matches(mode_class, "AutoChessGameMode", "")? {
             return Ok(None);
         }
-        let native = self.ptr(controller, NATIVE)?;
+        let native = field64(&fields, NATIVE);
         if native == 0 {
             return Ok(None);
         }
         require(pointer(native), "invalid native controller")?;
-        let level = self.ptr(controller, LEVEL)?;
+        let level = field64(&fields, LEVEL);
         require(level == 0 || pointer(level), "invalid level pointer")?;
-        let statics = self.ptr(class, STATIC_FIELDS)?;
         require(pointer(statics), "invalid battle clock storage")?;
         let battle = Battle {
             root,
@@ -677,9 +1043,10 @@ impl<M: Memory> Reader<'_, M> {
             },
             mode_class,
             statics,
-            tick: self.bytes(statics, CLOCK)?,
-            state: word32(&self.bytes::<4>(controller, STATE)?),
-            side: word32(&self.bytes::<4>(controller, PLAYER_SIDE)?),
+            // Read the clock directly before the local fetch and again after the counters.
+            tick: self.raw().bytes(statics, CLOCK)?,
+            state: field32(&fields, STATE),
+            side: field32(&fields, PLAYER_SIDE),
         };
         require(
             battle.state <= 3
@@ -687,67 +1054,200 @@ impl<M: Memory> Reader<'_, M> {
                 && (0..MAX_SECONDS * SECOND).contains(&battle.time()),
             "invalid battle clock, state or side",
         )?;
-        Ok(Some(battle))
+        let refs = ControllerRefs {
+            logger: field64(&fields, LOGGER),
+            map: field64(&fields, MAP_DATA),
+            units: field64(&fields, UNIT_MANAGER),
+            level_id: field64(&fields, LEVEL_ID),
+        };
+        Ok(Some((battle, refs)))
     }
 
-    fn counter_source(&self, controller: u64) -> io::Result<Option<CounterSource>> {
-        let logger = self.ptr(controller, LOGGER)?;
+    /// A class's parent and static field storage.
+    fn class_links(&self, class: u64) -> io::Result<(u64, u64)> {
+        Ok((
+            self.link(class, CLASS_PARENT)?,
+            self.link(class, STATIC_FIELDS)?,
+        ))
+    }
+
+    /// A pointer in type metadata. Neither served from nor recorded in a session.
+    fn link(&self, base: u64, offset: u64) -> io::Result<u64> {
+        let slot = base.wrapping_add(offset);
+        if let Some(&value) = self.classes.links.lock().unwrap().get(&slot) {
+            return Ok(value);
+        }
+        let value = self.raw().ptr(base, offset)?;
+        if value != 0 && value != LAZY_ROOT {
+            self.classes.links.lock().unwrap().insert(slot, value);
+        }
+        Ok(value)
+    }
+
+    /// `logger` is the controller's logger reference. The fields the source is derived from,
+    /// including each object's class, join `held`: unchanged, they give the same source.
+    fn counter_source(
+        &self,
+        controller: u64,
+        logger: u64,
+        held: &mut Vec<Record>,
+    ) -> io::Result<Option<CounterSource>> {
+        held.push(Record::u64(controller + LOGGER, logger));
         if logger == 0 {
             return Ok(None);
         }
-        self.object(logger, "BattleLogger", "Torappu.Battle")?;
+        let fields =
+            self.fields::<{ STATS as usize + 8 }>(logger, "BattleLogger", "Torappu.Battle")?;
         require(
-            self.ptr(logger, OWNER)? == controller,
+            field64(&fields, OWNER) == controller,
             "battle logger has a different owner",
         )?;
-        let stats = self.ptr(logger, STATS)?;
+        held.extend([0, OWNER, STATS].map(|offset| Record::field(logger, &fields, offset, 8)));
+        let stats = field64(&fields, STATS);
         if stats == 0 {
             return Ok(None);
         }
-        self.object(stats, "BattleStats", "")?;
+        let fields = self.fields::<{ ROWS as usize + 8 }>(stats, "BattleStats", "")?;
+        held.extend([0, ROWS].map(|offset| Record::field(stats, &fields, offset, 8)));
         Ok(Some(CounterSource {
             logger,
             stats,
-            rows: self.ptr(stats, ROWS)?,
+            rows: field64(&fields, ROWS),
         }))
     }
 
-    fn operators(&self, rows: u64) -> io::Result<BTreeMap<String, OperatorDamage>> {
-        self.object(rows, "ListDict`2", "Torappu")?;
-        let list = self.pair_list(rows, MAX_ROWS)?;
-        let mut entries = [0; MAX_ROWS * ROW_SIZE];
-        let entries = &mut entries[..list.count * ROW_SIZE];
-        if !entries.is_empty() {
-            self.read(list.items, ARRAY_DATA, entries)?;
-        }
-        let mut operators = BTreeMap::new();
-        let mut text = [0; MAX_KEY * 2];
-        for entry in entries.chunks_exact(ROW_SIZE) {
-            if let Some(key) = self.operator_key(word64(entry), &mut text)? {
-                match operators.entry(key.to_owned()) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(self.damage(word64(&entry[8..]))?);
+    /// Also returns each row's key string object and its key, if it names an operator: strings
+    /// are immutable, and the rows keep them alive, so a unit naming the same object names the
+    /// same key. The keys of an unmodified list are taken from the previous sample.
+    fn operators(
+        &self,
+        rows: u64,
+        keys: &mut Vec<(u64, Option<String>)>,
+    ) -> io::Result<BTreeMap<String, OperatorDamage>> {
+        let (list, entries) = self.pair_list(rows, MAX_ROWS, ROW_SIZE)?;
+        let known = self
+            .session
+            .and_then(|session| session.row_keys.take())
+            .filter(|last| last.rows == rows && last.head == list.head && last.entries == entries)
+            .map(|last| last.keys);
+        let mut held = Vec::new();
+        list.hold(rows, &entries, &mut held);
+        let operators = self.holding(&mut held, "operator rows changed while reading", |held| {
+            let mut operators = BTreeMap::new();
+            let mut text = [0; MAX_KEY * 2];
+            for (i, entry) in entries.chunks_exact(ROW_SIZE).enumerate() {
+                let key = match &known {
+                    Some(known) => known[i].1.clone(),
+                    None => self
+                        .operator_key(word64(entry), &mut text)?
+                        .map(str::to_owned),
+                };
+                keys.push((word64(entry), key.clone()));
+                if let Some(key) = key {
+                    match operators.entry(key) {
+                        Entry::Vacant(slot) => {
+                            slot.insert(self.damage(word64(&entry[8..]), held)?);
+                        }
+                        Entry::Occupied(_) => return Err(invalid("duplicate operator key")),
                     }
-                    Entry::Occupied(_) => return Err(invalid("duplicate operator key")),
                 }
             }
+            Ok(operators)
+        })?;
+        // Only rows that held still while their keys were read vouch for them.
+        if let Some(session) = self.session {
+            *session.row_keys.borrow_mut() = Some(RowKeys {
+                rows,
+                head: list.head,
+                entries,
+                keys: keys.clone(),
+            });
         }
-        if !entries.is_empty() {
-            let mut current = [0; MAX_ROWS * ROW_SIZE];
-            let current = &mut current[..entries.len()];
-            self.read(list.items, ARRAY_DATA, current)?;
-            require(current == entries, "operator rows changed while reading")?;
-        }
-        self.same_list(rows, &list)?;
         Ok(operators)
     }
 
-    /// Only a forward clock change can return `Ok(false)`; a rewind or a different
-    /// controller, state or side is a discontinuity even during optional placement.
-    fn same_tick(&self, battle: &Battle) -> io::Result<bool> {
-        Ok(self.checked_clock(battle)? == (battle.frame(), battle.time()))
+    /// Runs a derivation that defers its stability checks into `held`. A derivation error after
+    /// a held read changed is a torn read, which the change explains; otherwise the caller
+    /// compares `held` again once it no longer relies on the derivation.
+    fn deferring<T>(
+        &self,
+        held: &mut Vec<Record>,
+        reason: &'static str,
+        derive: impl FnOnce(&mut Vec<Record>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = derive(held);
+        // The derivation's own error stands if the comparison cannot be made.
+        let changed =
+            matches!(&result, Err(error) if !torn(error)) && !self.still(held).unwrap_or(true);
+        stable(!changed, reason)?;
+        result
     }
 
+    /// `deferring`, then compares every held read again at once.
+    fn holding<T>(
+        &self,
+        held: &mut Vec<Record>,
+        reason: &'static str,
+        derive: impl FnOnce(&mut Vec<Record>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let value = self.deferring(held, reason, derive)?;
+        stable(self.still(held)?, reason)?;
+        Ok(value)
+    }
+
+    /// Whether every held read still returns its bytes: reads within 4 KiB of each other take
+    /// one read, always from memory.
+    fn still(&self, held: &[Record]) -> io::Result<bool> {
+        self.raw().unchanged(&Trace(spans(held.iter())))
+    }
+
+    /// This reader outside any session: reads go to memory and are not logged.
+    fn raw(&self) -> Self {
+        Reader {
+            session: None,
+            ..*self
+        }
+    }
+
+    /// Whether every recorded read still returns its bytes.
+    fn unchanged(&self, trace: &Trace) -> io::Result<bool> {
+        let mut buffer = [0; SPAN_LIMIT as usize];
+        let mut large = Vec::new();
+        for span in &trace.0 {
+            let bytes = if span.len <= buffer.len() {
+                &mut buffer[..span.len]
+            } else {
+                large.resize(span.len, 0);
+                &mut large[..]
+            };
+            match self.read(span.start, 0, bytes) {
+                Ok(()) => {
+                    if span.parts.iter().any(|(offset, expected)| {
+                        bytes[*offset..*offset + expected.len()] != expected[..]
+                    }) {
+                        return Ok(false);
+                    }
+                }
+                // Joining reads only saves calls and must not change an outcome: if the span
+                // cannot be read whole, compare each read by itself.
+                Err(_) if span.parts.len() > 1 => {
+                    for (offset, expected) in &span.parts {
+                        let part = &mut bytes[..expected.len()];
+                        self.read(span.start, *offset as u64, part)?;
+                        if part != &expected[..] {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
+    /// A different controller, state or side, or a rewind, is a discontinuity even during
+    /// optional placement; a forward clock is not: under Wine a read of several hundred reads
+    /// spans the 30 Hz battle tick routinely.
     fn checked_clock(&self, battle: &Battle) -> io::Result<(u32, i64)> {
         let Identity {
             controller,
@@ -755,21 +1255,28 @@ impl<M: Memory> Reader<'_, M> {
             level,
             mode,
         } = battle.identity;
+        let same_controller = |fields: &[u8; CONTROLLER_FIELDS]| {
+            word64(fields) == battle.class
+                && field64(fields, GAME_MODE) == mode
+                && field64(fields, NATIVE) == native
+                && field64(fields, LEVEL) == level
+                && field32(fields, STATE) == battle.state
+                && field32(fields, PLAYER_SIDE) == battle.side
+        };
         require(
-            self.ptr(battle.root, 0)? == battle.class
-                && self.ptr(battle.class, CLASS_PARENT)? == battle.parent
-                && self.ptr(battle.parent, STATIC_FIELDS)? == battle.singleton
+            self.link(battle.root, 0)? == battle.class
+                && self.class_links(battle.class)? == (battle.parent, battle.statics)
+                && self.link(battle.parent, STATIC_FIELDS)? == battle.singleton
                 && self.ptr(battle.singleton, 0)? == controller
-                && self.ptr(controller, 0)? == battle.class
-                && self.ptr(controller, GAME_MODE)? == mode
-                && self.ptr(mode, 0)? == battle.mode_class
-                && self.ptr(controller, NATIVE)? == native
-                && self.ptr(controller, LEVEL)? == level
-                && self.ptr(battle.class, STATIC_FIELDS)? == battle.statics
-                && word32(&self.bytes::<4>(controller, STATE)?) == battle.state
-                && word32(&self.bytes::<4>(controller, PLAYER_SIDE)?) == battle.side,
+                && same_controller(&self.bytes(controller, 0)?)
+                && self.ptr(mode, 0)? == battle.mode_class,
             "battle changed while reading",
         )?;
+        self.clock(battle)
+    }
+
+    /// The battle clock now, which may only have moved forward.
+    fn clock(&self, battle: &Battle) -> io::Result<(u32, i64)> {
         let tick = self.bytes::<12>(battle.statics, CLOCK)?;
         let frame = word32(&tick);
         let time = word64(&tick[4..]) as i64;
@@ -782,70 +1289,86 @@ impl<M: Memory> Reader<'_, M> {
 
     /// The tiles this player's deployed operators stand on. Units of the other player, traps,
     /// and operators not standing on a tile of the map are left out; `None` before the level
-    /// is named.
-    fn board(&self, battle: &Battle, local: &Local) -> io::Result<Option<Placement>> {
+    /// is named. What the placement relies on is held for the caller to compare again.
+    fn board(
+        &self,
+        battle: &Battle,
+        refs: &ControllerRefs,
+        local: &Local,
+        keys: &[(u64, Option<String>)],
+    ) -> io::Result<Option<Placement>> {
         let controller = battle.identity.controller;
-        let level_id = self.ptr(controller, LEVEL_ID)?;
+        let (map, level_id) = (refs.map, refs.level_id);
         if level_id == 0 {
             return Ok(None);
         }
         let level = self
             .ascii(level_id, b"_#.-/", &mut [0; MAX_LEVEL * 2])?
             .to_owned();
-        let map = self.ptr(controller, MAP_DATA)?;
-        self.object(map, "MapData", "Torappu")?;
-        let grid = self.ptr(map, MAP_GRID)?;
-        self.object(grid, "Int16[,]", "System")?;
-        let (rows, cols) = self.grid_size(grid)?;
+        let fields = self.fields::<{ MAP_TILES as usize + 8 }>(map, "MapData", "Torappu")?;
+        let (grid, tiles) = (field64(&fields, MAP_GRID), field64(&fields, MAP_TILES));
+        let mut sources = vec![
+            Record::u64(controller + MAP_DATA, map),
+            Record::u64(controller + LEVEL_ID, level_id),
+            Record::field(map, &fields, MAP_GRID, 8),
+            Record::field(map, &fields, MAP_TILES, 8),
+        ];
+        let (rows, cols) = self.grid_size(
+            grid,
+            &self.fields(grid, "Int16[,]", "System")?,
+            &mut sources,
+        )?;
         let mut cells = vec![0; (2 * rows * cols) as usize];
         self.read(grid, ARRAY_DATA, &mut cells)?;
-        let tiles = self.ptr(map, MAP_TILES)?;
-        self.object(tiles, "TileData[]", "Torappu")?;
-        let tile_count = self.ptr(tiles, ARRAY_LENGTH)?;
+        let header =
+            self.fields::<{ ARRAY_LENGTH as usize + 8 }>(tiles, "TileData[]", "Torappu")?;
+        let tile_count = field64(&header, ARRAY_LENGTH);
         require(
             (1..=MAX_MAP_SIDE * MAX_MAP_SIDE).contains(&tile_count),
             "invalid map tiles",
         )?;
+        sources.push(Record::field(tiles, &header, ARRAY_LENGTH, 8));
         let mut tile_data = vec![0; (8 * tile_count) as usize];
         self.read(tiles, ARRAY_DATA, &mut tile_data)?;
         let mut units = Vec::new();
-        let deployments = self.deployments(battle, local, |key, data, height| {
-            // The tile's place is the one grid cell holding its data's index.
-            let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
-            let mut places = cells
-                .chunks_exact(2)
-                .enumerate()
-                .filter(|(_, cell)| {
-                    index.is_some_and(|index| {
-                        i16::from_le_bytes([cell[0], cell[1]]) as usize == index
+        let deployments = self.deployments(
+            battle,
+            refs.units,
+            local,
+            keys,
+            &mut sources,
+            |key, data, height| {
+                // The tile's place is the one grid cell holding its data's index.
+                let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
+                let mut places = cells
+                    .chunks_exact(2)
+                    .enumerate()
+                    .filter(|(_, cell)| {
+                        index.is_some_and(|index| {
+                            i16::from_le_bytes([cell[0], cell[1]]) as usize == index
+                        })
                     })
-                })
-                .map(|(place, _)| place as u64);
-            if let (Some(place), None) = (places.next(), places.next()) {
-                units.push(UnitTile {
-                    key: key.to_owned(),
-                    col: (place % cols) as u32,
-                    row: (place / cols) as u32,
-                    height,
-                });
-            }
-        })?;
-        let mut layout = DefaultHasher::new();
-        for chunk in cells
-            .chunks(MAP_HASH_CHUNK)
-            .chain(tile_data.chunks(MAP_HASH_CHUNK))
-        {
-            layout.write(chunk);
-        }
-        let map = MapSource {
-            level_id,
-            map,
-            grid,
-            tiles,
-            size: (rows, cols),
-            tile_count,
-            layout: layout.finish(),
-        };
+                    .map(|(place, _)| place as u64);
+                if let (Some(place), None) = (places.next(), places.next()) {
+                    units.push(UnitTile {
+                        key: key.to_owned(),
+                        col: (place % cols) as u32,
+                        row: (place / cols) as u32,
+                        height,
+                    });
+                }
+            },
+        )?;
+        // The same arrays can acquire different indices or tile references in place: hold
+        // the bytes used for placement.
+        sources.push(Record {
+            address: grid + ARRAY_DATA,
+            bytes: cells,
+        });
+        sources.push(Record {
+            address: tiles + ARRAY_DATA,
+            bytes: tile_data,
+        });
         units.sort_by(|a, b| (&a.key, a.row, a.col).cmp(&(&b.key, b.row, b.col)));
         Ok(Some(Placement {
             board: Board {
@@ -855,162 +1378,162 @@ impl<M: Memory> Reader<'_, M> {
                 units,
                 camera: None,
             },
-            map,
             deployments,
+            sources,
         }))
     }
 
-    fn grid_size(&self, grid: u64) -> io::Result<(u64, u64)> {
-        let bounds = self.bytes::<32>(self.ptr(grid, ARRAY_BOUNDS)?, 0)?;
+    /// `header` is the `Int16[,]` at `grid`: its bounds pointer and total length, which join
+    /// `held` with the bounds.
+    fn grid_size(
+        &self,
+        grid: u64,
+        header: &[u8; ARRAY_LENGTH as usize + 8],
+        held: &mut Vec<Record>,
+    ) -> io::Result<(u64, u64)> {
+        let at = field64(header, ARRAY_BOUNDS);
+        let bounds = self.bytes::<32>(at, 0)?;
         let (rows, cols) = (word64(&bounds), word64(&bounds[16..]));
         require(
             word32(&bounds[8..]) == 0
                 && word32(&bounds[24..]) == 0
                 && (1..=MAX_MAP_SIDE).contains(&rows)
                 && (1..=MAX_MAP_SIDE).contains(&cols)
-                && self.ptr(grid, ARRAY_LENGTH)? == rows * cols,
+                && field64(header, ARRAY_LENGTH) == rows * cols,
             "invalid map grid",
         )?;
+        held.extend([
+            Record::field(grid, header, ARRAY_BOUNDS, 8),
+            Record::field(grid, header, ARRAY_LENGTH, 8),
+            Record {
+                address: at,
+                bytes: bounds.to_vec(),
+            },
+        ]);
         Ok((rows, cols))
     }
 
-    fn check_map(&self, controller: u64, map: MapSource) -> io::Result<()> {
-        let check_source = || {
-            require(
-                self.ptr(controller, LEVEL_ID)? == map.level_id
-                    && self.ptr(controller, MAP_DATA)? == map.map
-                    && self.ptr(map.map, MAP_GRID)? == map.grid
-                    && self.ptr(map.map, MAP_TILES)? == map.tiles
-                    && self.grid_size(map.grid)? == map.size
-                    && self.ptr(map.tiles, ARRAY_LENGTH)? == map.tile_count,
-                "map changed while reading",
-            )
-        };
-        check_source()?;
-        // The same arrays can acquire different indices or tile references in place.
-        // Compare the bytes used for placement, without reconstructing or retaining a grid.
-        let mut layout = DefaultHasher::new();
-        let mut buffer = [0; MAP_HASH_CHUNK];
-        let (rows, cols) = map.size;
-        for (array, length) in [
-            (map.grid, (2 * rows * cols) as usize),
-            (map.tiles, (8 * map.tile_count) as usize),
-        ] {
-            for offset in (0..length).step_by(MAP_HASH_CHUNK) {
-                let chunk = &mut buffer[..(length - offset).min(MAP_HASH_CHUNK)];
-                self.read(array, ARRAY_DATA + offset as u64, chunk)?;
-                layout.write(chunk);
-            }
-        }
-        require(layout.finish() == map.layout, "map layout changed")?;
-        check_source()
-    }
-
+    /// `manager` is the controller's unit manager reference. Returns what the deployments
+    /// rely on, held for the caller to compare again; the map's references join `sources`.
     fn deployments(
         &self,
         battle: &Battle,
+        manager: u64,
         local: &Local,
+        keys: &[(u64, Option<String>)],
+        sources: &mut Vec<Record>,
         mut place: impl FnMut(&str, u64, u32),
-    ) -> io::Result<Deployments> {
+    ) -> io::Result<Vec<Record>> {
         let controller = battle.identity.controller;
-        let manager = self.ptr(controller, UNIT_MANAGER)?;
-        self.object(manager, "UnitManager", "Torappu.Battle")?;
-        let characters = self.ptr(manager, CHARACTERS)?;
-        self.object(characters, "UnorderedArray`1", "Torappu")?;
-        let items = self.ptr(characters, UNIT_ITEMS)?;
-        self.object(items, "Unit[]", "Torappu.Battle")?;
+        let characters = field64(
+            &self.fields::<{ CHARACTERS as usize + 8 }>(
+                manager,
+                "UnitManager",
+                "Torappu.Battle",
+            )?,
+            CHARACTERS,
+        );
+        let header =
+            self.fields::<{ UNIT_COUNT as usize + 4 }>(characters, "UnorderedArray`1", "Torappu")?;
+        let (items, count) = (field64(&header, UNIT_ITEMS), field32(&header, UNIT_COUNT));
         // Slots past the count keep units that left the field, still pointing at their tiles.
-        let count = u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?));
-        require(
-            count <= self.ptr(items, ARRAY_LENGTH)? && count <= MAX_UNITS,
-            "invalid unit count",
-        )?;
-        let mut slots = [0; 8 * MAX_UNITS as usize];
-        let slots = &mut slots[..(8 * count) as usize];
-        self.read(items, ARRAY_DATA, slots)?;
-        let mut placed = 0;
-        let mut bindings = 0u64;
+        let count = u64::from(count);
+        require(count <= MAX_UNITS, "invalid unit count")?;
+        // The array's header and its live slots in one read.
+        let mut array = [0; (ARRAY_DATA + 8 * MAX_UNITS) as usize];
+        let array = &mut array[..(ARRAY_DATA + 8 * count) as usize];
+        require(pointer(items), "invalid managed object")?;
+        self.read(items, 0, array)?;
+        self.class(word64(array), "Unit[]", "Torappu.Battle")?;
+        require(count <= field64(array, ARRAY_LENGTH), "invalid unit count")?;
+        let slots = &array[ARRAY_DATA as usize..];
+        // The units, and every deployment and tile read through them, hold still until all are
+        // read.
+        let mut held = vec![
+            Record::u64(controller + UNIT_MANAGER, manager),
+            Record::u64(manager + CHARACTERS, characters),
+            Record::field(characters, &header, UNIT_ITEMS, 8),
+            Record::field(characters, &header, UNIT_COUNT, 4),
+        ];
+        if !slots.is_empty() {
+            held.push(Record {
+                address: items + ARRAY_DATA,
+                bytes: slots.to_vec(),
+            });
+        }
         let mut text = [0; MAX_KEY * 2];
-        self.local_units(local, battle.side, slots, |unit| {
-            let id = self.ptr(unit, UNIT_ID)?;
-            let Some(key) = self.operator_key(id, &mut text)? else {
-                return Ok(());
-            };
-            let tile = self.ptr(unit, ROOT_TILE)?;
-            if tile == 0 {
-                return Ok(());
-            }
-            self.object(tile, "Tile", "Torappu.Battle")?;
-            let data = self.ptr(tile, TILE_DATA)?;
-            self.object(data, "TileData", "Torappu")?;
-            let height = word32(&self.bytes::<4>(data, HEIGHT_TYPE)?);
-            require(height <= 8, "invalid tile height")?;
-            place(key, data, height);
-            require(
-                self.ptr(unit, UNIT_ID)? == id
-                    && self.ptr(unit, ROOT_TILE)? == tile
-                    && self.ptr(tile, TILE_DATA)? == data,
-                "unit placement changed",
-            )?;
-            // The card table may reorder without changing the deployed local units.
-            let mut hash = DefaultHasher::new();
-            (unit, key, tile, data, height).hash(&mut hash);
-            placed += 1;
-            bindings = bindings.wrapping_add(hash.finish());
-            Ok(())
+        self.deferring(&mut held, "units changed while reading", |held| {
+            self.local_units(local, battle.side, slots, held, sources, |fields, held| {
+                let id = field64(fields, UNIT_ID);
+                let key = match keys.iter().find(|(object, _)| *object == id) {
+                    Some((_, Some(key))) => key.as_str(),
+                    // A row's key that names no operator.
+                    Some((_, None)) => return Ok(()),
+                    None => match self.operator_key(id, &mut text)? {
+                        Some(key) => key,
+                        None => return Ok(()),
+                    },
+                };
+                let tile = field64(fields, ROOT_TILE);
+                if tile == 0 {
+                    return Ok(());
+                }
+                let data = field64(
+                    &self.fields::<{ TILE_DATA as usize + 8 }>(tile, "Tile", "Torappu.Battle")?,
+                    TILE_DATA,
+                );
+                let height = field32(
+                    &self.fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
+                    HEIGHT_TYPE,
+                );
+                require(height <= 8, "invalid tile height")?;
+                place(key, data, height);
+                held.push(Record::u64(tile + TILE_DATA, data));
+                Ok(())
+            })
         })?;
-        let mut again = [0; 8 * MAX_UNITS as usize];
-        let again = &mut again[..slots.len()];
-        self.read(items, ARRAY_DATA, again)?;
-        require(
-            again == slots
-                && self.ptr(controller, UNIT_MANAGER)? == manager
-                && self.ptr(manager, CHARACTERS)? == characters
-                && self.ptr(characters, UNIT_ITEMS)? == items
-                && u64::from(word32(&self.bytes::<4>(characters, UNIT_COUNT)?)) == count,
-            "units changed while reading",
-        )?;
-        Ok(Deployments {
-            manager,
-            characters,
-            items,
-            placed,
-            bindings,
-        })
+        Ok(held)
     }
 
     fn camera(&self, image: Image) -> io::Result<CameraPose> {
         require(image.size >= CAMERA_RVA + 8, "camera root outside module")?;
-        let class = self.ptr(image.base, CAMERA_RVA)?;
+        let class = self.link(image.base, CAMERA_RVA)?;
         self.class(class, "CameraController", "Torappu.Battle")?;
-        let parent = self.ptr(class, CLASS_PARENT)?;
+        let parent = self.link(class, CLASS_PARENT)?;
         self.class(parent, "SingletonMonoBehaviour`1", "Torappu")?;
-        let statics = self.ptr(parent, STATIC_FIELDS)?;
+        let statics = self.link(parent, STATIC_FIELDS)?;
         require(pointer(statics), "invalid camera singleton storage")?;
         let controller = self.ptr(statics, 0)?;
+        require(pointer(controller), "camera controller differs from root")?;
+        // The controller's class, active camera and cached pose in one read.
+        let fields = self.bytes::<{ CAMERA_POSE as usize + 32 }>(controller, 0)?;
         require(
-            pointer(controller) && self.ptr(controller, 0)? == class,
+            word64(&fields) == class,
             "camera controller differs from root",
         )?;
-        let camera = self.ptr(controller, ACTIVE_CAMERA)?;
-        require(pointer(camera), "invalid active camera")?;
-        let camera_class = self.ptr(camera, 0)?;
-        self.class(camera_class, "Camera", "UnityEngine")?;
-        let native = self.ptr(camera, NATIVE)?;
-        require(pointer(native), "invalid native camera")?;
-        let bytes = self.bytes::<32>(controller, CAMERA_POSE)?;
+        let camera = field64(&fields, ACTIVE_CAMERA);
+        let camera_fields =
+            self.fields::<{ NATIVE as usize + 8 }>(camera, "Camera", "UnityEngine")?;
         require(
-            self.bytes::<32>(controller, CAMERA_POSE)? == bytes
-                && self.ptr(camera, NATIVE)? == native
-                && self.ptr(camera, 0)? == camera_class
-                && self.ptr(controller, ACTIVE_CAMERA)? == camera
-                && self.ptr(controller, 0)? == class
-                && self.ptr(statics, 0)? == controller
-                && self.ptr(parent, STATIC_FIELDS)? == statics
-                && self.ptr(class, CLASS_PARENT)? == parent
-                && self.ptr(image.base, CAMERA_RVA)? == class,
+            pointer(field64(&camera_fields, NATIVE)),
+            "invalid native camera",
+        )?;
+        // Other controller fields animate; only these must hold still.
+        let held = |fields: &[u8; CAMERA_POSE as usize + 32]| {
+            (
+                word64(fields),
+                field64(fields, ACTIVE_CAMERA),
+                <[u8; 32]>::try_from(&fields[CAMERA_POSE as usize..]).unwrap(),
+            )
+        };
+        let native = |fields: &[u8; NATIVE as usize + 8]| (word64(fields), field64(fields, NATIVE));
+        require(
+            held(&self.bytes(controller, 0)?) == held(&fields)
+                && native(&self.bytes(camera, 0)?) == native(&camera_fields)
+                && self.ptr(statics, 0)? == controller,
             "camera changed while reading",
         )?;
+        let bytes = &fields[CAMERA_POSE as usize..];
         let at = |slot| f32::from_bits(word32(&bytes[slot * 4..]));
         let pose = CameraPose {
             position: std::array::from_fn(at),
@@ -1032,8 +1555,7 @@ impl<M: Memory> Reader<'_, M> {
 
     /// Decode the managed UTF-16 string in place, allocating only for keys kept by statistics.
     fn ascii<'b>(&self, object: u64, extra: &[u8], storage: &'b mut [u8]) -> io::Result<&'b str> {
-        self.object(object, "String", "System")?;
-        let length = word32(&self.bytes::<4>(object, 16)?) as usize;
+        let length = field32(&self.fields::<20>(object, "String", "System")?, 16) as usize;
         require(
             (1..=storage.len() / 2).contains(&length),
             "invalid string length",
@@ -1050,13 +1572,14 @@ impl<M: Memory> Reader<'_, M> {
         Ok(std::str::from_utf8(&storage[..length]).expect("validated ASCII"))
     }
 
-    fn damage(&self, row: u64) -> io::Result<OperatorDamage> {
-        self.object(row, "CharAdvancedStats", "")?;
-        let types = self.ptr(row, DAMAGE)?;
-        self.object(types, "List`1", "System.Collections.Generic")?;
-        let list = self.list(types, 6)?;
-        require(list.count == 6, "invalid damage counter count")?;
-        let values = self.bytes::<24>(list.items, ARRAY_DATA)?;
+    /// The list pointer and list head the counters were read through join `held`.
+    fn damage(&self, row: u64, held: &mut Vec<Record>) -> io::Result<OperatorDamage> {
+        let types = field64(
+            &self.fields::<{ DAMAGE as usize + 8 }>(row, "CharAdvancedStats", "")?,
+            DAMAGE,
+        );
+        let (list, values) = self.list(types, LIST, 6, 4, None)?;
+        require(values.len() == 24, "invalid damage counter count")?;
         let at = |slot: usize| {
             let value = f32::from_bits(word32(&values[4 * slot..]));
             require((0.0..=1e15).contains(&value), "invalid damage counter")?;
@@ -1070,77 +1593,124 @@ impl<M: Memory> Reader<'_, M> {
             elemental: at(5)?,
             healing: at(4)?,
         };
-        require(
-            self.ptr(row, DAMAGE)? == types,
-            "damage list changed while reading",
-        )?;
-        self.same_list(types, &list)?;
+        held.push(Record::u64(row + DAMAGE, types));
+        list.hold(types, &[], held);
         Ok(damage)
     }
 
-    fn pair_list(&self, object: u64, max: usize) -> io::Result<List> {
-        let list = self.list(object, max)?;
-        if list.items != 0 {
-            self.object(list.items, "KeyValuePair`2[]", "System.Collections.Generic")?;
-        }
-        Ok(list)
+    /// A `Torappu.ListDict` and its rows of `size` bytes.
+    fn pair_list(&self, object: u64, max: usize, size: usize) -> io::Result<(List, Vec<u8>)> {
+        self.list(object, PAIR_LIST, max, size, Some(PAIRS))
     }
 
-    fn list(&self, object: u64, max: usize) -> io::Result<List> {
-        let head = self.bytes::<16>(object, LIST_HEAD)?;
+    /// A list object's class and head in one read, then its backing array's class, length and
+    /// live rows of `size` bytes in another.
+    fn list(
+        &self,
+        object: u64,
+        (name, namespace): (&'static str, &'static str),
+        max: usize,
+        size: usize,
+        array: Option<(&'static str, &'static str)>,
+    ) -> io::Result<(List, Vec<u8>)> {
+        let fields = self.fields::<{ LIST_HEAD as usize + 16 }>(object, name, namespace)?;
+        let head: [u8; 16] = fields[LIST_HEAD as usize..].try_into().unwrap();
         let items = word64(&head);
         let count = word32(&head[8..]) as usize;
         require(count <= max, "invalid list count")?;
-        let capacity = if items == 0 && count == 0 {
-            0
+        let list = List { head, items };
+        if items == 0 && count == 0 {
+            return Ok((list, Vec::new()));
+        }
+        require(pointer(items), "invalid list backing array")?;
+        let mut rows = vec![0; ARRAY_DATA as usize + size * count];
+        if let Some((name, namespace)) = array {
+            self.read(items, 0, &mut rows)?;
+            self.class(word64(&rows), name, namespace)?;
         } else {
-            require(pointer(items), "invalid list backing array")?;
-            self.ptr(items, ARRAY_LENGTH)?
-        };
+            // Address order is not a version fence. Fetch the mutable counters
+            // only after reading their list head, never from a prefetched span.
+            self.raw().read(items, 0, &mut rows)?;
+        }
         require(
-            (count as u64..=65_536).contains(&capacity),
+            (count as u64..=65_536).contains(&field64(&rows, ARRAY_LENGTH)),
             "invalid list backing capacity",
         )?;
-        Ok(List {
-            head,
-            items,
-            count,
-            capacity,
-        })
+        rows.drain(..ARRAY_DATA as usize);
+        Ok((list, rows))
     }
 
-    fn same_list(&self, object: u64, list: &List) -> io::Result<()> {
-        require(
-            self.bytes::<16>(object, LIST_HEAD)? == list.head
-                && (list.items == 0 || self.ptr(list.items, ARRAY_LENGTH)? == list.capacity),
-            "list changed while reading",
-        )
-    }
-
-    fn object(&self, object: u64, name: &str, namespace: &str) -> io::Result<()> {
+    fn object(&self, object: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(pointer(object), "invalid managed object")?;
         self.class(self.ptr(object, 0)?, name, namespace)
     }
 
-    fn class(&self, class: u64, name: &str, namespace: &str) -> io::Result<()> {
+    /// A managed object's header and its first `N` bytes of fields in one read.
+    fn fields<const N: usize>(
+        &self,
+        object: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<[u8; N]> {
+        require(pointer(object), "invalid managed object")?;
+        let fields = self.bytes::<N>(object, 0)?;
+        self.class(word64(&fields), name, namespace)?;
+        Ok(fields)
+    }
+
+    /// Whether `class` is the named class or derives from it, within `MAX_DERIVATION` parents.
+    /// Parents are type metadata links, read once.
+    fn derives(
+        &self,
+        mut class: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<bool> {
+        for _ in 0..=MAX_DERIVATION {
+            if self.class_matches(class, name, namespace)? {
+                return Ok(true);
+            }
+            class = self.link(class, CLASS_PARENT)?;
+            if class == 0 {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    fn class(&self, class: u64, name: &'static str, namespace: &'static str) -> io::Result<()> {
         require(
             self.class_matches(class, name, namespace)?,
             "unexpected managed type",
         )
     }
 
-    fn class_matches(&self, class: u64, name: &str, namespace: &str) -> io::Result<bool> {
+    fn class_matches(
+        &self,
+        class: u64,
+        name: &'static str,
+        namespace: &'static str,
+    ) -> io::Result<bool> {
         require(pointer(class), "invalid managed class")?;
-        let names = self.bytes::<16>(class, 16)?;
+        let key = (class, name, namespace);
+        if let Some(&matches) = self.classes.names.lock().unwrap().get(&key) {
+            return Ok(matches);
+        }
+        // Immutable metadata: neither served from nor recorded in a session.
+        let raw = self.raw();
+        let names = raw.bytes::<16>(class, 16)?;
+        let mut matches = true;
         for (address, expected) in [(word64(&names), name), (word64(&names[8..]), namespace)] {
             let mut text = [0; 64];
             let text = &mut text[..expected.len() + 1];
-            self.read(address, 0, text)?;
+            raw.read(address, 0, text)?;
             if !text.starts_with(expected.as_bytes()) || text[expected.len()] != 0 {
-                return Ok(false);
+                matches = false;
+                break;
             }
         }
-        Ok(true)
+        self.classes.names.lock().unwrap().insert(key, matches);
+        Ok(matches)
     }
 
     fn ptr(&self, base: u64, offset: u64) -> io::Result<u64> {
@@ -1165,7 +1735,17 @@ impl<M: Memory> Reader<'_, M> {
             address <= ADDRESS_LIMIT - buffer.len() as u64,
             "invalid read extent",
         )?;
-        self.0.read(address, buffer)
+        let Some(session) = self.session else {
+            return self.memory.read(address, buffer);
+        };
+        if !session.serve(address, buffer) {
+            self.memory.read(address, buffer)?;
+        }
+        session.log.borrow_mut().push(Record {
+            address,
+            bytes: buffer.to_vec(),
+        });
+        Ok(())
     }
 }
 
@@ -1181,6 +1761,14 @@ fn word32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
 }
 
+fn field64(fields: &[u8], offset: u64) -> u64 {
+    word64(&fields[offset as usize..])
+}
+
+fn field32(fields: &[u8], offset: u64) -> u32 {
+    word32(&fields[offset as usize..])
+}
+
 fn require(condition: bool, reason: &'static str) -> io::Result<()> {
     if condition {
         Ok(())
@@ -1193,10 +1781,27 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
 }
 
+/// Fails with a torn read: the game changed a value while it was being read. This is not
+/// malformed data, and the next poll validates everything again.
+fn stable(condition: bool, reason: &'static str) -> io::Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(io::Error::new(ErrorKind::Interrupted, reason))
+    }
+}
+
+pub(crate) fn torn(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::Interrupted && error.raw_os_error().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::collections::BTreeSet;
+
+    mod bench;
 
     const IMAGE: Image = Image {
         base: 0x4000_0000,
@@ -1227,10 +1832,37 @@ mod tests {
     const VIEW: u64 = 0xc3_000;
     const SEAT: u32 = 3;
 
+    /// The byte at `at` within a read of `bytes` at `address`, if the read covers it. Readers
+    /// may take a field alone or with its neighbours, so races target addresses, not reads.
+    fn byte_at(address: u64, bytes: &mut [u8], at: u64) -> Option<&mut u8> {
+        bytes.get_mut(usize::try_from(at.checked_sub(address)?).ok()?)
+    }
+
+    fn covers(address: u64, bytes: &[u8], at: u64) -> bool {
+        at.checked_sub(address)
+            .is_some_and(|i| i < bytes.len() as u64)
+    }
+
+    /// Overwrites the bytes of `value` at `at` that a read at `address` covers.
+    fn patch(address: u64, bytes: &mut [u8], at: u64, value: &[u8]) {
+        for (i, &byte) in value.iter().enumerate() {
+            if let Some(slot) = byte_at(address, bytes, at + i as u64) {
+                *slot = byte;
+            }
+        }
+    }
+
+    /// A managed allocation is contiguous: fields an object leaves unset read as zero up to
+    /// this size (past `Character`'s last field), so readers may take several fields at once.
+    const OBJECT_SPAN: u64 = 0x600;
+
     #[derive(Default)]
     struct Scene {
         bytes: BTreeMap<u64, u8>,
         name_offset: u64,
+        classes: BTreeSet<u64>,
+        /// Addresses whose header names a registered class.
+        objects: BTreeSet<u64>,
     }
 
     impl Scene {
@@ -1512,6 +2144,9 @@ mod tests {
 
         fn u64(&mut self, address: u64, value: u64) {
             self.put(address, &value.to_le_bytes());
+            if self.classes.contains(&value) {
+                self.objects.insert(address);
+            }
         }
 
         fn u32(&mut self, address: u64, value: u32) {
@@ -1519,6 +2154,7 @@ mod tests {
         }
 
         fn class(&mut self, class: u64, name: &str, namespace: &str) {
+            self.classes.insert(class);
             for (offset, text) in [(16, name), (24, namespace)] {
                 let at = self.name_offset;
                 self.name_offset += 64;
@@ -1534,6 +2170,8 @@ mod tests {
             self.u32(object + LIST_HEAD + 8, count);
             self.u32(object + LIST_HEAD + 12, 0);
             self.u64(items + ARRAY_LENGTH, u64::from(count));
+            // The backing array is an allocation with a header, whatever its element class.
+            self.objects.insert(items);
         }
 
         fn clock(&mut self, frame: u32, time: i64) {
@@ -1545,10 +2183,19 @@ mod tests {
     impl Memory for Scene {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             for (i, byte) in bytes.iter_mut().enumerate() {
-                *byte = *self
-                    .bytes
-                    .get(&(address + i as u64))
-                    .ok_or_else(|| invalid("fixture read outside populated bytes"))?;
+                let at = address + i as u64;
+                *byte = match self.bytes.get(&at) {
+                    Some(&byte) => byte,
+                    None if self
+                        .objects
+                        .range(..=at)
+                        .next_back()
+                        .is_some_and(|start| at - start < OBJECT_SPAN) =>
+                    {
+                        0
+                    }
+                    None => return Err(invalid("fixture read outside populated bytes")),
+                };
             }
             Ok(())
         }
@@ -1649,12 +2296,25 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             initial.round_marker + 3
         );
+        // Type metadata never returns to its lazy token once set: only a new reader sees it.
         scene.u64(ROOT, LAZY_ROOT);
+        assert!(matches!(
+            Decoder::default().sample(&scene, IMAGE).unwrap(),
+            Snapshot::Waiting
+        ));
+        scene.u64(ROOT, 0x11_000);
+        scene.u64(0x13_000, 0);
         assert!(matches!(
             decoder.sample(&scene, IMAGE).unwrap(),
             Snapshot::Waiting
         ));
-        scene.u64(ROOT, 0x11_000);
+        // The slot still names a replaced controller's memory, now holding another object.
+        scene.u64(0x13_000, LOG);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE).unwrap(),
+            Snapshot::Waiting
+        ));
+        scene.u64(0x13_000, CTRL);
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
             initial.round_marker + 4
@@ -1703,7 +2363,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_type_or_hud_round_splits_even_when_the_clock_does_not_restart() {
+    fn a_new_type_splits_even_when_the_clock_does_not_restart_but_a_hud_round_alone_does_not() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         let normal = live(&mut decoder, &scene);
@@ -1724,11 +2384,314 @@ mod tests {
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 2
         );
+        // The HUD round advancing while the battle, its clock and its counters go on is the
+        // round finishing, not a new engagement; a reset table or clock is.
         scene.u32(CENTER + 0x3c, 12);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 2
+        );
+        scene.u32(CENTER + 0x3c, 13);
+        scene.u32(VALUES + 4, 1f32.to_bits());
         assert_eq!(
             live(&mut decoder, &scene).round_marker,
             normal.round_marker + 3
         );
+        scene.u32(CENTER + 0x3c, 15);
+        assert_eq!(
+            live(&mut decoder, &scene).round_marker,
+            normal.round_marker + 4
+        );
+    }
+
+    #[test]
+    fn a_battle_keeps_its_group_when_the_hud_round_advances_as_it_ends() {
+        enum Advance {
+            Before,
+            With,
+            After,
+        }
+        for (kind, area, flag) in [(4, 25, FINISHED), (5, 29, ACTIVE + 0x10)] {
+            for advance in [Advance::Before, Advance::With, Advance::After] {
+                let mut scene = Scene::new();
+                scene.combat(kind, area, 1);
+                let mut decoder = Decoder::default();
+                scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                live(&mut decoder, &scene);
+                scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+                let battle = live(&mut decoder, &scene);
+                assert!(!battle.estimated);
+                scene.clock(61, 3 * SECOND);
+                // The round counter moves on before, with or after the completion shows.
+                match advance {
+                    Advance::Before => {
+                        scene.u32(CENTER + 0x3c, 12);
+                        let last = live(&mut decoder, &scene);
+                        assert_eq!(last.round_marker, battle.round_marker);
+                        assert!(!last.estimated && !last.ended);
+                    }
+                    Advance::With => scene.u32(CENTER + 0x3c, 12),
+                    // An ended group is settled; its table is not read under the new round.
+                    Advance::After => {
+                        scene.put(flag, &[1]);
+                        let end = live(&mut decoder, &scene);
+                        assert!(end.ended && !end.estimated);
+                        assert_eq!(end.round_marker, battle.round_marker);
+                        scene.u32(CENTER + 0x3c, 12);
+                        assert!(matches!(
+                            decoder.sample(&scene, IMAGE),
+                            Ok(Snapshot::State(Phase::Settling))
+                        ));
+                        continue;
+                    }
+                }
+                scene.put(flag, &[1]);
+                let end = live(&mut decoder, &scene);
+                assert!(end.ended && !end.estimated);
+                assert_eq!(end.round_marker, battle.round_marker);
+                assert_eq!(end.operators, battle.operators);
+            }
+        }
+    }
+
+    #[test]
+    fn only_continuing_counters_can_finish_a_battle_across_a_hud_change() {
+        for (hud, damage, accepted) in [(12, 1f32, false), (12, 99., true), (11, 1., true)] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let first = live(&mut decoder, &scene);
+            scene.u32(CENTER + 0x3c, hud);
+            scene.put(FINISHED, &[1]);
+            scene.clock(61, 3 * SECOND);
+            scene.u32(0x1d_000 + LIST_HEAD + 12, 1);
+            scene.u32(VALUES + 4, damage.to_bits());
+            if accepted {
+                let end = live(&mut decoder, &scene);
+                assert!(end.ended);
+                assert_eq!(end.round_marker, first.round_marker);
+                assert_eq!(end.operators["char_example"].physical, f64::from(damage));
+            } else {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        decoder.sample(&scene, IMAGE),
+                        Ok(Snapshot::State(Phase::Settling))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_correction_follows_the_hud_of_an_empty_end_without_changing_groups() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let mut history = crate::record::RoundHistory::default();
+        let first = live(&mut decoder, &scene);
+        let marker = first.round_marker;
+        history.observe(first).unwrap();
+        scene.u32(CENTER + 0x3c, 12);
+        scene.put(FINISHED, &[1]);
+        scene.clock(61, 3 * SECOND);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let carried = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(carried.frame.ended && carried.counters_carried_forward);
+        assert_eq!(carried.frame.operators["char_example"].physical, 15.5);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        scene.u32(VALUES + 4, 1f32.to_bits());
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Settling))
+        ));
+        // Only the first confirmed measurement under HUD 12 must continue HUD 11.
+        for damage in [99f32, 1.] {
+            scene.u32(VALUES + 4, damage.to_bits());
+            let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(corrected.frame.ended && !corrected.counters_carried_forward);
+            assert_eq!(corrected.frame.round_marker, marker);
+            assert_eq!(
+                corrected.frame.operators["char_example"].physical,
+                f64::from(damage)
+            );
+        }
+    }
+
+    #[test]
+    fn an_ended_battle_whose_round_moves_on_during_a_read_skips_it() {
+        /// Once the counters are read, the HUD round has advanced.
+        struct Advancing<'a>(&'a Scene, Cell<bool>);
+        impl Memory for Advancing<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.0.read(address, bytes)?;
+                if covers(address, bytes, VALUES) {
+                    self.1.set(true);
+                }
+                if self.1.get() {
+                    patch(address, bytes, CENTER + 0x3c, &12u32.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        live(&mut decoder, &scene);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[1]);
+        let end = live(&mut decoder, &scene);
+        assert!(end.ended && !end.estimated);
+        decoder.plan = FetchPlan::default();
+        assert!(matches!(
+            decoder.sample(&Advancing(&scene, Cell::new(false)), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
+        // Settlement corrections of the same round stay in its group, not estimated.
+        scene.u32(VALUES + 4, 20f32.to_bits());
+        let corrected = live(&mut decoder, &scene);
+        assert!(corrected.ended && !corrected.estimated);
+        assert_eq!(corrected.round_marker, end.round_marker);
+    }
+
+    #[test]
+    fn a_tick_during_placement_keeps_the_frame_of_its_counters_and_a_rewind_does_not() {
+        /// The clock moves once the counters' recheck has read it, the second clock read.
+        struct Ticking<'a> {
+            scene: &'a Scene,
+            frame: u32,
+            clock_reads: Cell<u32>,
+        }
+        impl Memory for Ticking<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if self.clock_reads.get() >= 2 {
+                    patch(address, bytes, CLOCK_AT, &self.frame.to_le_bytes());
+                }
+                if covers(address, bytes, CLOCK_AT) {
+                    self.clock_reads.set(self.clock_reads.get() + 1);
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let ticking = |frame| Ticking {
+            scene: &scene,
+            frame,
+            clock_reads: Cell::new(0),
+        };
+        let Ok(Snapshot::Live(frame)) = decoder.sample_stats(&ticking(61), IMAGE) else {
+            panic!("expected the frame of the counters' tick");
+        };
+        assert_eq!(frame.frame, 60);
+        assert_eq!(frame.board.unwrap().units.len(), 1);
+        assert!(decoder.camera_target().is_some());
+        assert!(matches!(
+            decoder.sample_stats(&ticking(59), IMAGE),
+            Ok(Snapshot::Interrupted(_))
+        ));
+        assert!(decoder.camera_target().is_none());
+    }
+
+    #[test]
+    fn the_game_moving_on_during_a_status_only_poll_skips_it() {
+        /// Once the state machine is read, `at` reads as `value`.
+        struct MovingOn<'a> {
+            scene: &'a Scene,
+            at: u64,
+            value: u32,
+            seen: Cell<bool>,
+        }
+        impl Memory for MovingOn<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if self.seen.get() {
+                    patch(address, bytes, self.at, &self.value.to_le_bytes());
+                }
+                if covers(address, bytes, MACHINE + 0x5c) {
+                    self.seen.set(true);
+                }
+                Ok(())
+            }
+        }
+        let mut scene = Scene::new();
+        scene.phase(2, 0);
+        scene.u32(CTRL + STATE, 1);
+        // The battle state advances, the side is assigned, or the garrison state changes.
+        for (at, value) in [
+            (CTRL + STATE, 2),
+            (CTRL + PLAYER_SIDE, 2),
+            (MACHINE + 0x5c, 9),
+        ] {
+            let mut decoder = Decoder::default();
+            let moving = MovingOn {
+                scene: &scene,
+                at,
+                value,
+                seen: Cell::new(false),
+            };
+            assert!(
+                matches!(decoder.sample_stats(&moving, IMAGE), Ok(Snapshot::Skipped)),
+                "{at:x}"
+            );
+            assert!(matches!(
+                decoder.sample_stats(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Preparing))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_joint_defense_does_not_start_on_the_table_its_battle_ended_with() {
+        for begin in [false, true] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            let battle = live(&mut decoder, &scene);
+            scene.put(FINISHED, &[1]);
+            let ended = live(&mut decoder, &scene);
+            assert!(ended.ended && !ended.estimated);
+            assert_eq!(ended.round_marker, battle.round_marker);
+
+            // The first MAIN can arrive directly, or after a BEGIN with the same stale table.
+            scene.put(FINISHED, &[0]);
+            scene.combat(5, 29, 1);
+            scene.clock(90, 3 * SECOND);
+            if begin {
+                scene.phase(5, 2);
+                assert!(matches!(
+                    decoder.sample(&scene, IMAGE),
+                    Ok(Snapshot::State(Phase::Starting))
+                ));
+                scene.phase(5, 3);
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    decoder.sample(&scene, IMAGE),
+                    Ok(Snapshot::State(Phase::Starting))
+                ));
+            }
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            let cleared = live(&mut decoder, &scene);
+            assert!(cleared.operators.is_empty());
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            scene.u32(VALUES + 4, 1f32.to_bits());
+            let defense = live(&mut decoder, &scene);
+            assert_eq!(defense.round_marker, battle.round_marker + 1);
+            assert!(!defense.estimated);
+        }
+
+        // Counters that moved on are a battle in progress, as before.
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[1]);
+        live(&mut decoder, &scene);
+        scene.put(FINISHED, &[0]);
+        scene.combat(5, 29, 1);
+        scene.u32(VALUES + 4, 9999f32.to_bits());
+        assert!(live(&mut decoder, &scene).estimated);
     }
 
     #[test]
@@ -1750,6 +2713,34 @@ mod tests {
             let frame = live(&mut Decoder::default(), &scene);
             assert_eq!(frame.board.unwrap().units.len(), 1);
             assert_eq!(frame.operators["char_example"].healing, 1234.0);
+        }
+    }
+
+    #[test]
+    fn a_warm_fetch_never_reads_the_previous_table_without_a_local_view() {
+        struct Guarded(Scene);
+        impl Memory for Guarded {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                for at in [LOG, ENTRIES, 0x1d_000 + LIST_HEAD, VALUES + 4] {
+                    assert!(!covers(address, bytes, at), "read {at:x} before ownership");
+                }
+                self.0.read(address, bytes)
+            }
+        }
+        for (field, value, expected) in [
+            (OBSERVER + 0x1c, 2, Phase::Spectating),
+            (OBSERVER + 0x24, 2, Phase::Uncertain),
+            (CTRL + PLAYER_SIDE, 0, Phase::Uncertain),
+            (AREA, 26, Phase::Uncertain),
+        ] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            live(&mut decoder, &scene);
+            scene.u32(field, value);
+            assert!(matches!(
+                decoder.sample_stats(&Guarded(scene), IMAGE),
+                Ok(Snapshot::State(phase)) if phase == expected
+            ));
         }
     }
 
@@ -1875,7 +2866,9 @@ mod tests {
         scene.u32(second + 16, 1500f32.to_bits());
         let healing = live(&mut decoder, &scene);
         assert_eq!(healing.round_marker, reset.round_marker + 1);
+        // Replacing a row modifies the list: strings are immutable.
         scene.put(0x1b_000 + 30, &u16::from(b'c').to_le_bytes());
+        scene.u32(0x17_000 + LIST_HEAD + 12, 1);
         let replaced = live(&mut decoder, &scene);
         assert_eq!(replaced.round_marker, healing.round_marker + 1);
         assert!(replaced.operators.contains_key("char_c"));
@@ -2304,8 +3297,9 @@ mod tests {
         scene.u64(0x66_100 + TILE_DATA, 0x57_100);
         scene.u64(0x57_100, 0x58_000);
         scene.u32(0x57_100 + HEIGHT_TYPE, 0);
-        assert!(target.read(&scene, IMAGE).is_err());
+        // The camera reader leaves the formation to statistics, which replace the target.
         let moved = stats_target(&mut decoder, &scene);
+        assert!(target.read(&scene, IMAGE).is_err());
         assert_ne!(moved.board_key(), target.board_key());
         assert_eq!(moved.round_marker(), target.round_marker());
         scene.clock(89, 4 * SECOND);
@@ -2348,7 +3342,7 @@ mod tests {
     impl<F: FnOnce()> Memory for DuringPose<'_, F> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if address == VIEW + CAMERA_POSE
+            if covers(address, bytes, VIEW + CAMERA_POSE)
                 && let Some(action) = self.action.take()
             {
                 action();
@@ -2406,22 +3400,6 @@ mod tests {
     }
 
     #[test]
-    fn camera_floor_survives_a_tick_during_placement() {
-        assert_camera_floor_survives(|decoder, scene| {
-            let advancing = AdvanceDuringPlacement {
-                scene,
-                placing: Cell::new(false),
-            };
-            let Snapshot::Live(frame) = decoder.sample_stats(&advancing, IMAGE).unwrap() else {
-                panic!("expected verified counters without placement");
-            };
-            assert_eq!((frame.frame, frame.game_seconds), (95, 4.0));
-            assert_eq!(frame.operators["char_example"].physical, 15.5);
-            assert!(frame.board.is_none());
-        });
-    }
-
-    #[test]
     fn camera_floor_survives_invalid_statistics() {
         assert_camera_floor_survives(|decoder, scene| {
             scene.u32(VALUES + 4, f32::NAN.to_bits());
@@ -2433,52 +3411,70 @@ mod tests {
     }
 
     #[test]
-    fn a_camera_target_rejects_changed_battle_view_map_and_deployment_ownership() {
+    fn a_camera_target_rejects_a_changed_battle_or_view_and_statistics_revoke_the_rest() {
         let mut scene = Scene::new();
         scene.camera(VIEW);
         let target = stats_target(&mut Decoder::default(), &scene);
         for (at, original, changed) in [
             (OBSERVER + 0x1c, SEAT, 2), // spectating
             (OBSERVER + 0x24, SEAT, 2), // cached view belongs to another seat
-            (CENTER + 0x38, SEAT, 2),
-            (CENTER + 0x3c, 11, 12),
-            (MACHINE + 0x5c, 4, 9), // paused
-            (MACHINE + 0x5c, 4, 7), // settling
-            (ACTIVE + 0x18, 3, 4),  // end of this battle
+            (MACHINE + 0x5c, 4, 9),     // paused
+            (MACHINE + 0x5c, 4, 7),     // settling
+            (ACTIVE + 0x18, 3, 4),      // end of this battle
             (CTRL + PLAYER_SIDE, 1, 2),
-            (AREA - 4, SEAT, 2),        // local seat no longer owns this side
-            (CARD + 0x30, SEAT, 2),     // deployed operator belongs to someone else
-            (LOCAL + 0x548, 40, 41),    // stale card association
-            (CHARS + UNIT_COUNT, 3, 1), // gone from the live slots
-            (0x57_400 + HEIGHT_TYPE, 1, 0),
         ] {
             scene.u32(at, changed);
             assert!(target.read(&scene, IMAGE).is_err(), "{at:x}");
             scene.u32(at, original);
         }
-        for (at, original) in [
-            (CTRL + NATIVE, 0x20_000),
-            (CTRL + MAP_DATA, MAPD),
-            (CTRL + LEVEL_ID, 0x68_000),
-            (MAPD + MAP_GRID, GRID),
-            (MAPD + MAP_TILES, TILES),
-            (GRID + ARRAY_LENGTH, 6),
-            (TILES + ARRAY_LENGTH, 6),
-            (TILES + ARRAY_DATA + 8 * 4, 0x57_400),
-            (LOG + OWNER, CTRL),
-            (LOCAL + ROOT_TILE, 0x66_000),
-        ] {
-            scene.u64(at, 0);
-            assert!(target.read(&scene, IMAGE).is_err(), "{at:x}");
-            scene.u64(at, original);
-        }
-        scene.put(FINISHED, &[1]);
+        scene.u64(CTRL + NATIVE, 0);
         assert!(target.read(&scene, IMAGE).is_err());
-        scene.put(FINISHED, &[0]);
+        scene.u64(CTRL + NATIVE, 0x20_000);
         for (frame, time) in [(59, 3 * SECOND), (61, SECOND)] {
             scene.clock(frame, time);
             assert!(target.read(&scene, IMAGE).is_err());
         }
+        scene.clock(60, 2 * SECOND + SECOND / 2);
+        assert!(target.read(&scene, IMAGE).unwrap().is_some());
+
+        // Ownership, the map and the formation are verified by the next statistics poll,
+        // which revokes or replaces the target it verified before.
+        let revoked = |scene: &mut Scene, change: &dyn Fn(&mut Scene)| {
+            let mut decoder = Decoder::default();
+            let target = stats_target(&mut decoder, scene);
+            let original = scene.bytes.clone();
+            change(scene);
+            let _ = decoder.sample_stats(scene, IMAGE);
+            let current = decoder.camera_target();
+            scene.bytes = original;
+            current.is_none_or(|current| !Arc::ptr_eq(&current, &target))
+                && target.read(scene, IMAGE).is_err()
+        };
+        for (at, changed) in [
+            (CENTER + 0x38, 2),
+            (CENTER + 0x3c, 12),
+            (AREA - 4, 2),           // local seat no longer owns this side
+            (CARD + 0x30, 2),        // deployed operator belongs to someone else
+            (LOCAL + 0x548, 41),     // stale card association
+            (CHARS + UNIT_COUNT, 1), // gone from the live slots
+            (0x57_400 + HEIGHT_TYPE, 0),
+        ] {
+            assert!(revoked(&mut scene, &|s| s.u32(at, changed)), "{at:x}");
+        }
+        for at in [
+            CTRL + MAP_DATA,
+            CTRL + LEVEL_ID,
+            MAPD + MAP_GRID,
+            MAPD + MAP_TILES,
+            GRID + ARRAY_LENGTH,
+            TILES + ARRAY_LENGTH,
+            TILES + ARRAY_DATA + 8 * 4,
+            LOG + OWNER,
+            LOCAL + ROOT_TILE,
+        ] {
+            assert!(revoked(&mut scene, &|s| s.u64(at, 0)), "{at:x}");
+        }
+        assert!(revoked(&mut scene, &|s| s.put(FINISHED, &[1])));
     }
 
     /// Replaces one field starting with the second pose read or the following guard reads.
@@ -2492,10 +3488,10 @@ mod tests {
     impl Memory for AfterPose<'_> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if self.seen.get() && address == self.at {
-                bytes[..4].copy_from_slice(&self.value.to_le_bytes());
+            if self.seen.get() {
+                patch(address, bytes, self.at, &self.value.to_le_bytes());
             }
-            if address == VIEW + CAMERA_POSE {
+            if covers(address, bytes, VIEW + CAMERA_POSE) {
                 self.seen.set(true);
             }
             Ok(())
@@ -2511,11 +3507,9 @@ mod tests {
         scene.clock(100, 5 * SECOND);
         for (at, value, valid) in [
             (CLOCK_AT, 99, false), // newer than the statistics anchor, but a rewind during the read
-            (AREA - 4, 2, false),
-            (CARD + 0x30, 2, false),
+            (OBSERVER + 0x18, 2, false),
             (MACHINE + 0x5c, 9, false),
-            (CTRL + MAP_DATA, 0, false),
-            (GRID + ARRAY_DATA, (1 << 16) | 4, false),
+            (CTRL + PLAYER_SIDE, 2, false),
             (CLOCK_AT, 101, true),
         ] {
             let race = AfterPose {
@@ -2533,19 +3527,19 @@ mod tests {
         }
         assert!(target.read(&scene, IMAGE).is_err()); // final check already saw frame 101
         scene.clock(101, 5 * SECOND);
-        scene.u32(CARD + 0x30, 2);
+        scene.u32(OBSERVER + 0x18, 2);
         let restored = AfterPose {
             scene: &scene,
-            at: CARD + 0x30,
+            at: OBSERVER + 0x18,
             value: SEAT,
             seen: Cell::new(false),
         };
         assert!(target.read(&restored, IMAGE).is_err());
-        scene.u32(CARD + 0x30, SEAT);
+        scene.u32(OBSERVER + 0x18, SEAT);
         scene.u32(VIEW + CAMERA_POSE + 28, f32::NAN.to_bits());
         let race = AfterPose {
             scene: &scene,
-            at: AREA - 4,
+            at: OBSERVER + 0x18,
             value: 2,
             seen: Cell::new(false),
         };
@@ -2594,8 +3588,8 @@ mod tests {
         impl Memory for MovingCamera<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.0.read(address, bytes)?;
-                if address == VIEW + CAMERA_POSE && self.1.replace(true) {
-                    bytes[0] ^= 1;
+                if covers(address, bytes, VIEW + CAMERA_POSE) && self.1.replace(true) {
+                    *byte_at(address, bytes, VIEW + CAMERA_POSE).unwrap() ^= 1;
                 }
                 Ok(())
             }
@@ -2634,6 +3628,8 @@ mod tests {
         }
     }
 
+    /// From the second read of the live slots on, the local unit's slot names another object:
+    /// the unit moved after the slots were first read.
     struct Moving<'a, M> {
         scene: &'a M,
         reads: Cell<u32>,
@@ -2642,10 +3638,10 @@ mod tests {
     impl<M: Memory> Memory for Moving<'_, M> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
             self.scene.read(address, bytes)?;
-            if address == ITEMS + ARRAY_DATA {
+            if covers(address, bytes, ITEMS + ARRAY_DATA) {
                 self.reads.set(self.reads.get() + 1);
-                if self.reads.get() == 2 {
-                    bytes[8] ^= 8;
+                if self.reads.get() >= 2 {
+                    *byte_at(address, bytes, ITEMS + ARRAY_DATA + 8).unwrap() ^= 8;
                 }
             }
             Ok(())
@@ -2653,7 +3649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_board_moving_mid_read_is_left_out_and_a_tile_is_never_guessed() {
+    fn a_board_moving_mid_read_skips_the_poll_and_a_tile_is_never_guessed() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
         scene.u32(0x17_000 + LIST_HEAD + 8, 0);
@@ -2663,85 +3659,38 @@ mod tests {
             scene: &scene,
             reads: Cell::new(0),
         };
-        let frame = live(&mut decoder, &moving);
-        assert_eq!((frame.board, frame.operators.len()), (None, 1));
+        assert!(matches!(
+            decoder.sample(&moving, IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
         assert!(!live(&mut decoder, &scene).estimated);
         let target = stats_target(&mut decoder, &scene);
-        scene.camera(VIEW);
-        // Two cells naming the operator's tile leave its place unknown even before statistics poll.
+        // Two cells naming the operator's tile leave its place unknown: the next poll
+        // leaves the unit out and revokes the target.
         scene.put(GRID + ARRAY_DATA, &4u16.to_le_bytes());
+        let Snapshot::Live(frame) = decoder.sample_stats(&scene, IMAGE).unwrap() else {
+            panic!("expected live statistics");
+        };
+        assert_eq!(frame.board.unwrap().units, []);
         assert!(target.read(&scene, IMAGE).is_err());
-        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, []);
-    }
-
-    struct AdvanceDuringPlacement<'a> {
-        scene: &'a Scene,
-        placing: Cell<bool>,
-    }
-
-    impl Memory for AdvanceDuringPlacement<'_> {
-        fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
-            self.scene.read(address, bytes)?;
-            if address == ITEMS + ARRAY_DATA {
-                self.placing.set(true);
-            }
-            if address == CLOCK_AT && self.placing.get() {
-                let advanced = word32(bytes) + 1;
-                bytes[..4].copy_from_slice(&advanced.to_le_bytes());
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_clock_tick_during_the_board_read_keeps_the_damage_frame_without_a_board() {
-        for advance in [false, true] {
-            let mut scene = Scene::new();
-            let mut decoder = Decoder::default();
-            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
-            live(&mut decoder, &scene);
-            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-            for (number, damage) in [(60, 100f32), (75, 110.), (90, 120.)] {
-                scene.clock(number, i64::from(number) * SECOND / 24);
-                scene.u32(VALUES + 4, damage.to_bits());
-                let ticking = advance && number == 60;
-                let sample = if ticking {
-                    decoder.sample_stats(
-                        &AdvanceDuringPlacement {
-                            scene: &scene,
-                            placing: Cell::new(false),
-                        },
-                        IMAGE,
-                    )
-                } else {
-                    decoder.sample_stats(&scene, IMAGE)
-                };
-                let Snapshot::Live(frame) = sample.unwrap() else {
-                    panic!("expected live statistics");
-                };
-                assert_eq!(frame.frame, number);
-                assert_eq!(frame.board.is_none(), ticking);
-                assert_eq!(decoder.camera_target().is_none(), ticking);
-                assert_eq!(frame.operators["char_example"].physical, f64::from(damage));
-                assert!(!frame.estimated);
-            }
-        }
     }
 
     #[test]
     fn switching_view_during_placement_keeps_only_the_already_validated_counters() {
+        /// The view switches once the counters' recheck has read the clock, the second clock
+        /// read of a poll: placement follows.
         struct Switch {
             scene: Scene,
-            placing: Cell<bool>,
+            clock_reads: Cell<u32>,
         }
         impl Memory for Switch {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == CTRL + LEVEL_ID {
-                    self.placing.set(true);
+                if covers(address, bytes, CLOCK_AT) {
+                    self.clock_reads.set(self.clock_reads.get() + 1);
                 }
-                if address == OBSERVER + 0x18 && self.placing.get() {
-                    bytes[4] = 2;
+                if self.clock_reads.get() >= 2 {
+                    patch(address, bytes, OBSERVER + 0x1c, &[2]);
                 }
                 Ok(())
             }
@@ -2759,7 +3708,7 @@ mod tests {
         ] {
             let mut switch = Switch {
                 scene: Scene::new(),
-                placing: Cell::new(false),
+                clock_reads: Cell::new(0),
             };
             let mut decoder = Decoder::default();
             switch.scene.clock(240, 10 * SECOND);
@@ -2769,6 +3718,8 @@ mod tests {
                 switch.scene.u32(0x17_000 + LIST_HEAD + 8, 2);
             }
             switch.scene.u32(VALUES + 4, 100f32.to_bits());
+            // The race follows the order of first reads, which a fetched plan would reorder.
+            decoder.plan = FetchPlan::default();
             let first = match placement {
                 Placement::Stable => decoder.sample_stats(&switch, IMAGE),
                 Placement::Moved => decoder.sample_stats(
@@ -2830,6 +3781,65 @@ mod tests {
     }
 
     #[test]
+    fn fetched_fields_serve_only_first_reads_and_rechecks_see_later_changes() {
+        /// Reads after the first `after` see a spectated seat.
+        struct Later<'a> {
+            scene: &'a Scene,
+            after: u64,
+            reads: Cell<u64>,
+        }
+        impl Memory for Later<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get() > self.after {
+                    patch(address, bytes, OBSERVER + 0x1c, &[2]);
+                }
+                Ok(())
+            }
+        }
+        let scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        let fetched = decoder.plan.view.len() as u64;
+        assert!(fetched > 0);
+        // The change follows the view fetch, so only the recheck sees the new seat.
+        let later = Later {
+            scene: &scene,
+            after: fetched,
+            reads: Cell::new(0),
+        };
+        assert!(matches!(
+            decoder.sample(&later, IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+        // A fetch that sees the change is a consistent observation of it.
+        let early = Later {
+            scene: &scene,
+            after: 0,
+            reads: Cell::new(0),
+        };
+        assert!(matches!(
+            decoder.sample(&early, IMAGE),
+            Ok(Snapshot::State(Phase::Spectating))
+        ));
+        assert!(live(&mut decoder, &scene).estimated);
+    }
+
+    #[test]
+    fn a_verified_class_does_not_vouch_for_another_type() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        live(&mut decoder, &scene);
+        // The statistics object now claims the String class verified for the operator keys.
+        scene.u64(0x16_000, 0x26_000);
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
     fn rejects_duplicates_wrong_owner_and_bad_damage() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
@@ -2853,7 +3863,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_clock_or_object_changes_during_counter_read() {
+    fn rejects_object_changes_during_counter_read() {
         struct Racing<'a> {
             scene: &'a Scene,
             change: u64,
@@ -2862,14 +3872,14 @@ mod tests {
         impl Memory for Racing<'_> {
             fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
                 self.scene.read(address, bytes)?;
-                if address == VALUES {
+                if covers(address, bytes, VALUES) {
                     self.after_damage.set(true);
                 }
-                if address == self.change && self.after_damage.get() {
-                    if address == OBSERVER + 0x18 {
-                        bytes[4] = 2;
-                    } else {
-                        bytes[0] ^= 1;
+                if self.after_damage.get() {
+                    if self.change == OBSERVER + 0x18 {
+                        patch(address, bytes, OBSERVER + 0x1c, &[2]);
+                    } else if let Some(byte) = byte_at(address, bytes, self.change) {
+                        *byte ^= 1;
                     }
                 }
                 Ok(())
@@ -2879,7 +3889,6 @@ mod tests {
         let mut decoder = Decoder::default();
         let initial = live(&mut decoder, &scene).round_marker;
         for change in [
-            CLOCK_AT,
             CTRL + LOGGER,
             LOG + STATS,
             0x16_000 + ROWS,
@@ -2887,22 +3896,340 @@ mod tests {
             CTRL + PLAYER_SIDE,
             CENTER + 0x3c,
             MACHINE + 0x60,
-            ACTIVE + 0x10,
             ACTIVE + 0x18,
             OBSERVER + 0x18,
             AREA - 4,
-            FINISHED,
         ] {
             let racing = Racing {
                 scene: &scene,
                 change,
                 after_damage: Cell::new(false),
             };
+            // The race follows the order of first reads, which a fetched plan would reorder.
+            decoder.plan = FetchPlan::default();
             assert!(
                 matches!(decoder.sample(&racing, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData)
             );
             assert!(live(&mut decoder, &scene).estimated);
             assert_eq!(live(&mut decoder, &scene).round_marker, initial);
+        }
+
+        // The battle ending during the read is not a failed read: the poll is skipped, and
+        // the next one reads the end of the same group without marking it estimated.
+        for flag in [ACTIVE + 0x10, FINISHED] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            let round = live(&mut decoder, &scene).round_marker;
+            let racing = Racing {
+                scene: &scene,
+                change: flag,
+                after_damage: Cell::new(false),
+            };
+            decoder.plan = FetchPlan::default();
+            assert!(matches!(
+                decoder.sample(&racing, IMAGE),
+                Ok(Snapshot::Skipped)
+            ));
+            scene.put(flag, &[1]);
+            let end = live(&mut decoder, &scene);
+            assert!(end.ended && !end.estimated);
+            assert_eq!(end.round_marker, round);
+        }
+    }
+
+    #[test]
+    fn a_tick_after_reading_damage_never_publishes_an_old_value_as_a_new_settlement()
+    -> io::Result<()> {
+        use std::{
+            cell::RefCell,
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct Finishing {
+            scene: RefCell<Scene>,
+            physical: u64,
+        }
+        impl Memory for Finishing {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                let mut scene = self.scene.borrow_mut();
+                scene.read(address, bytes)?;
+                if covers(address, bytes, self.physical) {
+                    scene.u32(0x1d_000 + LIST_HEAD + 12, 1);
+                    scene.clock(61, 3 * SECOND);
+                    scene.u32(self.physical, 99f32.to_bits());
+                    scene.put(FINISHED, &[1]);
+                }
+                Ok(())
+            }
+        }
+
+        for array in [0x10_000, 0x1e_000] {
+            for clear in [false, true] {
+                let mut scene = Scene::new();
+                let mut values = [0; 24];
+                scene.read(VALUES, &mut values)?;
+                scene.list(0x1d_000, array, 6);
+                scene.put(array + ARRAY_DATA, &values);
+                let mut decoder = Decoder::default();
+                scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                let empty = decoder.sample_stats(&scene, IMAGE);
+                scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+                let initial = decoder.sample_stats(&scene, IMAGE);
+                let race = Finishing {
+                    scene: RefCell::new(scene),
+                    physical: array + ARRAY_DATA + 4,
+                };
+                let changed = decoder.sample_stats(&race, IMAGE);
+                let mut scene = race.scene.into_inner();
+                if clear {
+                    scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                }
+                let end = decoder.sample_stats(&scene, IMAGE);
+                let dir = std::env::temp_dir().join(format!(
+                    "adc-tick-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let mut recorder = crate::Recorder::new(dir.clone())?;
+                let mut stream = crate::Stream::new(1);
+                let mut wire = Vec::new();
+                recorder.apply(crate::Publication::Recording(true), None)?;
+                for sample in [empty, initial, changed, end] {
+                    let _ = stream.dispatch(
+                        crate::worker::classify(sample)?.map(Ok),
+                        |_| Ok(()),
+                        |item| recorder.apply(item, Some(&mut wire)),
+                    )?;
+                }
+                drop(recorder);
+                let archived = fs::read(fs::read_dir(&dir)?.next().unwrap()?.path())?;
+                fs::remove_dir_all(dir)?;
+                assert_eq!(wire, archived);
+                let rows = serde_json::Deserializer::from_slice(&wire)
+                    .into_iter::<serde_json::Value>()
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[0]["frame"], 60);
+                assert_eq!(rows[0]["operators"]["char_example"]["physical"], 15.5);
+                assert_eq!(rows[1]["frame"], 61);
+                assert_eq!(rows[1]["ended"], true);
+                assert_eq!(rows[1]["estimated"], false);
+                assert_eq!(rows[1]["counters_carried_forward"], clear);
+                assert_eq!(
+                    rows[1]["operators"]["char_example"]["physical"],
+                    if clear { 15.5 } else { 99. }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_concurrent_update_during_a_read_skips_it_without_interrupting_the_round() {
+        /// After the read of `trigger`, every read of `at` sees `value` at byte `index`.
+        struct Concurrent<'a> {
+            scene: &'a Scene,
+            trigger: u64,
+            at: u64,
+            index: usize,
+            value: u8,
+            seen: Cell<bool>,
+        }
+        impl Memory for Concurrent<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if self.seen.get() {
+                    patch(address, bytes, self.at + self.index as u64, &[self.value]);
+                }
+                if covers(address, bytes, self.trigger) {
+                    self.seen.set(true);
+                }
+                Ok(())
+            }
+        }
+        fn update(scene: &Scene, trigger: u64, at: u64, index: usize, value: u8) -> Concurrent<'_> {
+            Concurrent {
+                scene,
+                trigger,
+                at,
+                index,
+                value,
+                seen: Cell::new(false),
+            }
+        }
+
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let initial = live(&mut decoder, &scene).round_marker;
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        let target = stats_target(&mut decoder, &scene);
+        for (trigger, at, index) in [
+            // The battle clock moves from frame 60 to 61 once this poll has read it.
+            (CLOCK_AT, CLOCK_AT, 0),
+            // The version of the damage list, the counter rows and the garrison singletons.
+            (VALUES, 0x1d_000 + LIST_HEAD, 12),
+            (VALUES, 0x17_000 + LIST_HEAD, 12),
+            (0x72_000 + ARRAY_DATA, 0x71_000 + 0x18, 20),
+        ] {
+            let skipped = decoder.sample_stats(&update(&scene, trigger, at, index, 61), IMAGE);
+            assert!(matches!(skipped, Ok(Snapshot::Skipped)));
+            assert_eq!(crate::worker::classify(skipped).unwrap().count(), 0);
+            assert!(Arc::ptr_eq(&decoder.camera_target().unwrap(), &target));
+            let Snapshot::Live(frame) = decoder.sample_stats(&scene, IMAGE).unwrap() else {
+                panic!("expected live statistics");
+            };
+            assert!(!frame.estimated);
+            assert_eq!(frame.round_marker, initial);
+        }
+        // A tick after reading the values cannot relabel them with the next frame.
+        assert!(matches!(
+            decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 61), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
+        // A rewind is still a discontinuity.
+        assert!(matches!(
+            decoder.sample_stats(&update(&scene, CLOCK_AT, CLOCK_AT, 0, 59), IMAGE),
+            Err(error) if error.kind() == ErrorKind::InvalidData
+        ));
+        assert!(decoder.camera_target().is_none());
+        assert!(live(&mut decoder, &scene).estimated);
+
+        // A status-only poll is not a failed read either.
+        scene.phase(2, 0);
+        assert!(matches!(
+            decoder.sample(&update(&scene, CLOCK_AT, CLOCK_AT, 0, 61), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Preparing))
+        ));
+    }
+
+    #[test]
+    fn a_row_failing_after_an_earlier_counter_list_changed_is_a_torn_read() {
+        /// Once the first operator's counters are read, the next row's key is no longer a
+        /// string; with `rebuilt`, the first operator's damage list also changes version.
+        struct Rebuilding<'a> {
+            scene: &'a Scene,
+            rebuilt: bool,
+            seen: Cell<bool>,
+        }
+        impl Memory for Rebuilding<'_> {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.scene.read(address, bytes)?;
+                if covers(address, bytes, VALUES) {
+                    self.seen.set(true);
+                }
+                if self.seen.get() {
+                    patch(address, bytes, 0x1b_000, &[0; 8]);
+                    if self.rebuilt {
+                        patch(address, bytes, 0x1d_000 + LIST_HEAD + 12, &[61]);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let scene = Scene::new();
+        for (rebuilt, torn) in [(true, true), (false, false)] {
+            let mut decoder = Decoder::default();
+            let result = decoder.sample_stats(
+                &Rebuilding {
+                    scene: &scene,
+                    rebuilt,
+                    seen: Cell::new(false),
+                },
+                IMAGE,
+            );
+            if torn {
+                assert!(matches!(result, Ok(Snapshot::Skipped)));
+            } else {
+                // Unchanged counters leave the key malformed.
+                assert!(matches!(result, Err(error) if error.kind() == ErrorKind::InvalidData));
+            }
+        }
+    }
+
+    #[test]
+    fn a_deployed_token_is_left_off_the_board_without_hiding_operators() {
+        const TOKEN: u64 = 0x63_000;
+        const TOKEN_CARD: u64 = 0x86_000;
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let expected = live(&mut decoder, &scene).board.unwrap().units;
+        assert_eq!(expected.len(), 1);
+        // A token derives from `Character`, and this seat's card deployed it.
+        scene.class(0x6b_000, "Token", "Torappu.Battle");
+        scene.u64(0x6b_000 + CLASS_PARENT, 0x65_000);
+        scene.u64(TOKEN, 0x6b_000);
+        scene.u32(TOKEN + UNIT_SIDE, 1);
+        scene.u64(TOKEN + UNIT_ID, 0x1b_000);
+        scene.u64(TOKEN + ROOT_TILE, 0x66_000);
+        scene.u32(TOKEN + 0x548, 42);
+        scene.u64(TOKEN_CARD, CARD + 0x20_000);
+        scene.u32(TOKEN_CARD + 0x30, SEAT);
+        scene.u32(TOKEN_CARD + 0x40, 1);
+        scene.u32(TOKEN_CARD + 0x44, 42);
+        scene.u64(TOKEN_CARD + 0x50, TOKEN);
+        scene.list(0x82_000, 0x83_000, 3);
+        scene.u64(0x83_000 + ARRAY_DATA + 32, 42);
+        scene.u64(0x83_000 + ARRAY_DATA + 40, TOKEN_CARD);
+        scene.u64(ITEMS + ARRAY_DATA + 24, TOKEN);
+        scene.u32(CHARS + UNIT_COUNT, 4);
+        assert_eq!(live(&mut decoder, &scene).board.unwrap().units, expected);
+    }
+
+    #[test]
+    fn a_battle_before_its_garrison_manager_is_registered_is_loading() {
+        let mut scene = Scene::new();
+        scene.class(0x6f_000, "OtherSingleton", "Torappu");
+        scene.u64(0x6e_000, 0x6f_000);
+        let mut decoder = Decoder::default();
+        for (count, value) in [(0, 0x73_000), (1, 0x6e_000)] {
+            scene.u32(0x71_000 + 0x20, count);
+            scene.u64(0x72_000 + ARRAY_DATA + 16, value);
+            assert!(matches!(
+                decoder.sample_stats(&scene, IMAGE),
+                Ok(Snapshot::State(Phase::Loading))
+            ));
+        }
+        scene.u64(0x72_000 + ARRAY_DATA + 16, 0x73_000);
+        live(&mut decoder, &scene);
+    }
+
+    #[test]
+    fn the_garrison_manager_is_found_wherever_it_moves_in_the_singleton_store() {
+        const OTHER_SINGLETON: u64 = 0x6e_000;
+        // Holds the manager's class but lies past the store's count: never a candidate.
+        const STALE_MANAGER: u64 = 0x6d_000;
+        let mut scene = Scene::new();
+        scene.class(0x6f_000, "OtherSingleton", "Torappu");
+        scene.u64(OTHER_SINGLETON, 0x6f_000);
+        scene.u64(STALE_MANAGER, 0x73_000 + 0x20_000);
+        scene.u64(0x72_000 + ARRAY_LENGTH, 2);
+        let mut decoder = Decoder::default();
+        for (rows, count) in [
+            ([OTHER_SINGLETON, 0x73_000], 2),
+            ([0x73_000, OTHER_SINGLETON], 2),
+            ([OTHER_SINGLETON, 0x73_000], 2),
+            ([0x73_000, STALE_MANAGER], 1),
+        ] {
+            scene.u32(0x71_000 + 0x20, count);
+            for (slot, value) in rows.into_iter().enumerate() {
+                let row = 0x72_000 + ARRAY_DATA + 24 * slot as u64;
+                scene.put(row, &[0; 24]);
+                scene.u64(row + 16, value);
+            }
+            live(&mut decoder, &scene);
         }
     }
 

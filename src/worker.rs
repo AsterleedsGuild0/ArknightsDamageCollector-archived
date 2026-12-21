@@ -78,17 +78,19 @@ pub(crate) fn serve(
 
 /// A failed placement recheck follows the validated counters in observation order.
 /// Both transports must deliver the gap even if the next frame is already estimated.
+/// A skipped read sends nothing: it is neither an observation nor a failure.
 pub(crate) fn classify(
     snapshot: io::Result<Snapshot>,
 ) -> io::Result<impl Iterator<Item = Message>> {
     let mut after = None;
     let first = match snapshot {
-        Ok(Snapshot::Waiting) => Message::Waiting,
-        Ok(Snapshot::State(phase)) => Message::State(phase),
-        Ok(Snapshot::Live(frame)) => Message::Frame(frame),
+        Ok(Snapshot::Skipped) => None,
+        Ok(Snapshot::Waiting) => Some(Message::Waiting),
+        Ok(Snapshot::State(phase)) => Some(Message::State(phase)),
+        Ok(Snapshot::Live(frame)) => Some(Message::Frame(frame)),
         Ok(Snapshot::Interrupted(frame)) => {
             after = Some(Phase::Uncertain);
-            Message::Frame(frame)
+            Some(Message::Frame(frame))
         }
         Err(error)
             if matches!(
@@ -96,11 +98,11 @@ pub(crate) fn classify(
                 io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
             ) || matches!(error.raw_os_error(), Some(299 | 487 | 998)) =>
         {
-            Message::InvalidFrame
+            Some(Message::InvalidFrame)
         }
         Err(error) => return Err(error),
     };
-    Ok(std::iter::once(first).chain(after.map(Message::State)))
+    Ok(first.into_iter().chain(after.map(Message::State)))
 }
 
 #[cfg(test)]
@@ -113,6 +115,7 @@ mod tests {
             classify(Ok(Snapshot::Waiting)).unwrap().next(),
             Some(Message::Waiting)
         ));
+        assert!(classify(Ok(Snapshot::Skipped)).unwrap().next().is_none());
         for phase in [
             Phase::Preparing,
             Phase::Starting,

@@ -1238,24 +1238,48 @@ pub fn curve(
     }
 
     let line_width = px(cfg.line_width, scale).max(1);
+    // A smooth line runs through the mean of each bucket of game time a few pixels wide. Buckets
+    // follow the game clock, so they stay put while the plot scrolls, and their length is a power
+    // of two, so it changes only when the observed span doubles.
+    let bucket = cfg.smooth.then(|| {
+        let seconds = span * f64::from(px(SMOOTH_PITCH, scale).max(1)) / f64::from(plot_width);
+        2f64.powf(seconds.log2().floor())
+    });
+    let (right, bottom) = (f64::from(plot_width - 1), f64::from(plot_height - 1));
     for entry in &entries {
         let ceiling = if entry.right_axis {
             right_ceiling
         } else {
             left_ceiling
         };
+        let place = |(seconds, value): (f64, f64)| {
+            (
+                ((seconds - start) / span * right).clamp(0.0, right),
+                (value / ceiling).clamp(0.0, 1.0) * bottom,
+            )
+        };
         for segment in entry
             .points
             .split(|(_, value)| value.is_none())
             .filter(|part| part.len() >= 2)
         {
-            let points = pixel_line(segment.iter().filter_map(|&(seconds, value)| {
-                let x = ((seconds - start) / span * f64::from(plot_width - 1))
-                    .round()
-                    .clamp(0.0, f64::from(plot_width - 1)) as i32;
-                let y = ((value? / ceiling).clamp(0.0, 1.0) * f64::from(plot_height - 1)).round()
-                    as i32;
-                Some((plot.left + x, plot.bottom - 1 - y))
+            let observed = segment
+                .iter()
+                .filter_map(|&(seconds, value)| Some((seconds, value?)));
+            let line = match bucket {
+                Some(bucket) => monotone(
+                    &knots(&observed.collect::<Vec<_>>(), bucket)
+                        .into_iter()
+                        .map(place)
+                        .collect::<Vec<_>>(),
+                ),
+                None => observed.map(place).collect(),
+            };
+            let points = pixel_line(line.into_iter().map(|(x, y)| {
+                (
+                    plot.left + x.round() as i32,
+                    plot.bottom - 1 - y.round() as i32,
+                )
             }));
             picture.ops.push(Op::Line {
                 points,
@@ -1538,6 +1562,78 @@ fn series_for(
         })
         .collect();
     (start, lines)
+}
+
+/// The widest a smoothing bucket spans on the plot, in pixels at scale 1.
+const SMOOTH_PITCH: f32 = 8.0;
+
+/// The mean of each bucket of `bucket` game seconds, between the exact first and last points.
+/// Times increase strictly.
+fn knots(points: &[(f64, f64)], bucket: f64) -> Vec<(f64, f64)> {
+    fn push(knots: &mut Vec<(f64, f64)>, knot: (f64, f64)) {
+        if knots.last().is_none_or(|last| knot.0 > last.0) {
+            knots.push(knot);
+        }
+    }
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return Vec::new();
+    };
+    let mut knots = vec![first];
+    let mut current = (first.0 / bucket).floor();
+    let (mut seconds, mut value, mut count) = (0.0, 0.0, 0.0);
+    for &(at, v) in points {
+        let index = (at / bucket).floor();
+        if index != current {
+            push(&mut knots, (seconds / count, value / count));
+            (seconds, value, count) = (0.0, 0.0, 0.0);
+            current = index;
+        }
+        (seconds, value, count) = (seconds + at, value + v, count + 1.0);
+    }
+    push(&mut knots, (seconds / count, value / count));
+    push(&mut knots, last);
+    knots
+}
+
+/// Steffen's monotone cubic through `knots`, which increase strictly in x, at every whole x
+/// between them. Between two knots it stays within their values: a rate never dips below zero,
+/// bulges above a peak or turns back.
+fn monotone(knots: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let n = knots.len();
+    if n < 3 {
+        return knots.to_vec();
+    }
+    let slope = |k: usize| (knots[k + 1].1 - knots[k].1) / (knots[k + 1].0 - knots[k].0);
+    let mut tangents = vec![0.0; n];
+    for k in 1..n - 1 {
+        let (s0, s1) = (slope(k - 1), slope(k));
+        if s0 * s1 > 0.0 {
+            let (h0, h1) = (knots[k].0 - knots[k - 1].0, knots[k + 1].0 - knots[k].0);
+            let p = (s0 * h1 + s1 * h0) / (h0 + h1);
+            tangents[k] = s0.signum() * (2.0 * s0.abs()).min(2.0 * s1.abs()).min(p.abs());
+        }
+    }
+    tangents[0] = (3.0 * slope(0) - tangents[1]) / 2.0;
+    tangents[n - 1] = (3.0 * slope(n - 2) - tangents[n - 2]) / 2.0;
+    let mut line = Vec::new();
+    for k in 0..n - 1 {
+        let ((x0, y0), (x1, y1)) = (knots[k], knots[k + 1]);
+        let h = x1 - x0;
+        line.push(knots[k]);
+        let mut x = x0.floor() + 1.0;
+        while x < x1 {
+            let t = (x - x0) / h;
+            let (t2, t3) = (t * t, t * t * t);
+            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+                + (t3 - 2.0 * t2 + t) * h * tangents[k]
+                + (3.0 * t2 - 2.0 * t3) * y1
+                + (t3 - t2) * h * tangents[k + 1];
+            line.push((x, y));
+            x += 1.0;
+        }
+    }
+    line.push(knots[n - 1]);
+    line
 }
 
 /// The smallest 1, 2 or 5 times a power of ten that is at least `value`; 1 for nothing.
@@ -2195,6 +2291,50 @@ mod tests {
         // Cumulative damage only rises, so y (downwards) never grows.
         assert!(drawn[0].windows(2).all(|pair| pair[1].1 <= pair[0].1));
         assert!(texts(&picture).contains(&text::total()));
+    }
+
+    #[test]
+    fn smooth_lines_ease_a_jump_without_overshoot_and_end_at_the_latest_rate() {
+        let mut board = Board::new(None);
+        for tick in 0..=1200 {
+            let seconds = f64::from(tick) / 20.0;
+            // 100 per second and one hit of 5000 at 30 s: the 5-second rate jumps by 1000.
+            let damage = 100.0 * seconds + if seconds >= 30.0 { 5000.0 } else { 0.0 };
+            board.push(Sample {
+                seconds,
+                damage: [("char_test".into(), damage)].into(),
+                ..Default::default()
+            });
+        }
+        let mut cfg = Config::default().widgets.curve;
+        cfg.series = Series::Total;
+        let mut draw = |smooth| {
+            cfg.smooth = smooth;
+            let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
+            let drawn = lines(&picture);
+            assert_eq!(drawn.len(), 1);
+            drawn[0].clone()
+        };
+        let (straight, smooth) = (draw(false), draw(true));
+        let steepest = |line: &[(i32, i32)]| {
+            line.windows(2)
+                .map(|pair| (pair[1].1 - pair[0].1).abs())
+                .max()
+                .unwrap()
+        };
+        // About 80 pixels between two samples, eased over about a second of game time.
+        assert!(steepest(&straight) > 70);
+        assert!(steepest(&smooth) < 30);
+        assert!(smooth.windows(2).all(|pair| pair[1].0 - pair[0].0 <= 1));
+        let span = |line: &[(i32, i32)]| {
+            let ys = line.iter().map(|&(_, y)| y);
+            (ys.clone().min().unwrap(), ys.max().unwrap())
+        };
+        let (top, bottom) = span(&straight);
+        let (smooth_top, smooth_bottom) = span(&smooth);
+        assert!(smooth_top >= top && smooth_bottom <= bottom);
+        assert_eq!(smooth.first(), straight.first());
+        assert_eq!(smooth.last(), straight.last());
     }
 
     #[test]

@@ -249,6 +249,8 @@ const zhCN: Messages = {
     width: '图表宽度（像素）',
     height: '图表高度（像素）',
     lineWidth: '线宽（像素）',
+    smooth: '平滑曲线',
+    smoothHint: '按每一小段游戏时间的平均值画成曲线，不出现突然的跳变',
     palette: '曲线颜色',
     line: '曲线 {number}',
     offsetY: '额外抬高（像素）',

@@ -1,7 +1,7 @@
 //! One statistics producer per verified game, plus a latest-only camera reader for the overlay.
 //! The consumer owns stream sequencing and all output. No game read runs under the target lock.
 use crate::{
-    battle::Decoder,
+    battle::{self, Decoder},
     camera_link::Link,
     protocol::{self, CameraKey, CameraPose},
     windows::{self, Game, Target},
@@ -22,6 +22,12 @@ use std::{
 use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
 
 pub(crate) const BATCH: usize = 8;
+/// While attached, the game's exit is checked through its handle at every read; a second
+/// client, which only a process snapshot reveals, is looked for this often.
+const DISCOVERY: Duration = Duration::from_secs(1);
+/// How long a failed read waits for the game to report its exit before the failure is fatal.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+const EXIT_POLL: Duration = Duration::from_millis(50);
 // Bound the response time to a new frequency or Stop, even at one sample per second.
 pub(crate) const CONTROL_POLL: Duration = Duration::from_millis(20);
 
@@ -138,6 +144,8 @@ impl<T: Send + Sync + 'static> CameraReader<T> {
                     if !state.closed && state.revision == revision {
                         match pose {
                             Ok((key, pose)) => output.publish(epoch, key, pose),
+                            // Like a missed tick: the last pose expires on its own.
+                            Err(error) if battle::torn(&error) => {}
                             Err(_) => output.invalidate(),
                         }
                     }
@@ -226,7 +234,7 @@ impl Sampler {
             Some(CameraReader::start(
                 Link::open(config.token)?,
                 move |target: &crate::battle::CameraTarget| {
-                    if !matches!(windows::discover()?, Target::Game(current) if current == pid) {
+                    if !reader.running()? {
                         return Err(io::ErrorKind::NotConnected.into());
                     }
                     let key = CameraKey {
@@ -241,21 +249,61 @@ impl Sampler {
             None
         };
         let mut decoder = Decoder::default();
+        let mut discovered = Instant::now();
         Self::spawn(schedule, move || {
-            match windows::discover() {
-                Ok(Target::Game(current)) if current == pid => {}
-                Ok(_) => return Ok(None),
-                Err(error) => return Err(crate::stage("discover_process", error)),
+            if discovered.elapsed() >= DISCOVERY {
+                match windows::discover() {
+                    Ok(Target::Game(current)) if current == pid => discovered = Instant::now(),
+                    Ok(_) => return Ok(None),
+                    Err(error) => return Err(crate::stage("discover_process", error)),
+                }
             }
-            let snapshot = if let Some(camera) = &camera {
-                let result = decoder.sample_stats(&*game, game.image());
-                camera.follow(decoder.camera_target());
-                result
-            } else {
-                decoder.sample(&*game, game.image())
+            if !game
+                .running()
+                .map_err(|error| crate::stage("discover_process", error))?
+            {
+                return Ok(None);
+            }
+            let mut sample = || {
+                if let Some(camera) = &camera {
+                    let result = decoder.sample_stats(&*game, game.image());
+                    camera.follow(decoder.camera_target());
+                    result
+                } else {
+                    decoder.sample(&*game, game.image())
+                }
             };
-            worker::classify(snapshot).map(Some)
+            // A torn read ended at a change the game just made, usually a tick of the battle
+            // clock: reading again at once has almost the whole tick to itself, instead of
+            // losing this poll.
+            let snapshot = match sample() {
+                Ok(crate::battle::Snapshot::Skipped) => sample(),
+                snapshot => snapshot,
+            };
+            match worker::classify(snapshot) {
+                // Reads of an exiting game fail (access denied under Wine) before its exit
+                // code is set: such a failure is the game leaving, not a fault of the reader.
+                Err(error) if Self::exited(&game) => {
+                    drop(error);
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
         })
+    }
+
+    /// Whether the game exits within `EXIT_GRACE`, polled through the read handle.
+    fn exited(game: &Game) -> bool {
+        let deadline = Instant::now() + EXIT_GRACE;
+        loop {
+            if !matches!(game.running(), Ok(true)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(EXIT_POLL);
+        }
     }
 
     pub(super) fn spawn<I: Iterator<Item = Message>>(
@@ -489,6 +537,37 @@ mod tests {
         resume.send(3.).unwrap();
         drop(camera);
         assert_eq!(view.latest(key()), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_torn_camera_read_keeps_the_last_pose_but_a_failed_one_hides_it() -> io::Result<()> {
+        let (token, view) = Link::create(60)?;
+        let (started, probes) = mpsc::channel();
+        let (resume, gate) = mpsc::channel::<io::Result<f32>>();
+        let camera = CameraReader::start(Link::open(token)?, move |key| {
+            started.send(()).unwrap();
+            let x = gate.recv_timeout(TIMEOUT).map_err(io::Error::other)??;
+            Ok((*key, Some(pose(x))))
+        })?;
+        camera.follow(Some(Arc::new(key())));
+        probes.recv_timeout(TIMEOUT).unwrap();
+        for (result, expected) in [
+            (Ok(1.), Some(Some(pose(1.)))),
+            (
+                Err(io::Error::new(io::ErrorKind::Interrupted, "list changed")),
+                Some(Some(pose(1.))),
+            ),
+            (Err(io::ErrorKind::InvalidData.into()), None),
+        ] {
+            resume.send(result).unwrap();
+            // The next read starts only after this result was applied.
+            probes.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(view.latest(key()), expected);
+        }
+        camera.follow(None);
+        resume.send(Ok(2.)).unwrap();
+        drop(camera);
         Ok(())
     }
 
