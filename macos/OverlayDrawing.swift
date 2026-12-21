@@ -569,9 +569,15 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let axesWidth = tickWidths.reduce(0, +) + Double(axes.count) * yAxisGap
 
     let rowCount = max(1, axes.map { $0.series.count }.max() ?? 0)
-    let legendSize = min(axis.font.pointSize, max(9 * scale, floor(plotHeight / Double(rowCount)) / 1.5))
+    let swatchW = (maxWidth == nil ? 18 : 12) * scale
+    let minimumSize = min(axis.font.pointSize, 9 * scale)
+    let preferredSize = min(axis.font.pointSize, max(minimumSize, floor(plotHeight / Double(rowCount)) / 1.5))
+    // Reserve eight em for each name/value pair. A shorter roster can use a
+    // larger font, but it must not force the two columns into a taller stack.
+    let pairedLimit = bound.map { (($0 - 2 * pad - gap) / 2 - swatchW - gap) / 8 } ?? .infinity
+    let legendSize = dual && pairedLimit >= minimumSize ? min(preferredSize, pairedLimit) : preferredSize
     let legendStyle = OverlayTextStyle(font: NSFontManager.shared.convert(axis.font, toSize: legendSize), color: axis.color)
-    let legendLine = legendStyle.line, swatchW = (maxWidth == nil ? 18 : 12) * scale
+    let legendLine = legendStyle.line
     func label(_ line: OverlaySeries, _ group: CurveAxis) -> String {
         totalMode ? overlayLabel(requestedDual ? group.metric : "total", chinese: chinese) : line.name
     }
@@ -592,8 +598,7 @@ func overlayCurve(_ history: OverlayHistory, widget: OverlayWidget, chinese: Boo
     let insideWidth = max(1, totalWidth - 2 * pad)
     let plotWidth = below ? max(1, insideWidth - axesWidth) : preferredWidth
     let columnWidth = (insideWidth - gap) / 2
-    // Preserve readable values and a useful name in very narrow external margins.
-    let stacked = below && dual && columnWidth < swatchW + gap + 8 * legendSize
+    let stacked = below && dual && pairedLimit < minimumSize
     let legendHeights = axes.map { Double($0.series.count + (stacked ? 1 : 0)) * legendLine }
     let legendHeight = stacked ? legendHeights.reduce(0, +) + gap : legendHeights.max() ?? 0
     let note = attributionNote(history.latest, chinese: chinese)
