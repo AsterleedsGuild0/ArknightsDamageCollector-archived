@@ -406,7 +406,7 @@ impl Config {
                 && curve.get("dualAxis").and_then(Value::as_bool) != Some(true)
                 && let Some(palette) = curve.get("palette")
             {
-                hps["palette"] = palette.clone();
+                merge(&mut hps["palette"], palette.clone());
             }
         }
         merge(&mut merged, value);
@@ -462,12 +462,6 @@ impl Config {
         curve.height = curve.height.clamp(60, 800);
         for style in [&mut curve.dps, &mut curve.hps] {
             style.line_width = finite(style.line_width, 2.0).clamp(1.0, 6.0);
-        }
-        if curve.dps.palette.is_empty() {
-            curve.dps.palette = Self::default().widgets.curve.dps.palette;
-        }
-        if curve.hps.palette.is_empty() {
-            curve.hps.palette = Self::default().widgets.curve.hps.palette;
         }
         let heads = &mut w.heads;
         heads.scale = finite(heads.scale, 1.0).clamp(SCALE.0, SCALE.1);
@@ -611,7 +605,8 @@ fn round(value: f32) -> f64 {
     (f64::from(value) * 10_000.0).round() / 10_000.0
 }
 
-/// Objects merge key by key; anything else replaces.
+/// Objects merge by key. Palettes override slots, keeping the metric's
+/// remaining default colors before switching to generated colors.
 fn merge(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(base), Value::Object(patch)) => {
@@ -622,6 +617,11 @@ fn merge(base: &mut Value, patch: Value) {
                         base.insert(key, value);
                     }
                 }
+            }
+        }
+        (Value::Array(defaults), Value::Array(colors)) if colors.len() < defaults.len() => {
+            for (slot, color) in defaults.iter_mut().zip(colors) {
+                *slot = color;
             }
         }
         (slot, patch) => *slot = patch,
@@ -635,7 +635,8 @@ mod tests {
     #[test]
     fn legacy_and_independent_curve_styles_apply_to_the_correct_metric() {
         let legacy = Config::parse(r##"{"widgets":{"curve":{"metric":"hps","lineWidth":4,"smooth":false,"palette":["#ABCDEF"]}}}"##).unwrap().widgets.curve;
-        assert_eq!(legacy.hps.palette, legacy.dps.palette);
+        assert_eq!(legacy.hps.palette[0], "#ABCDEF");
+        assert_eq!(legacy.dps.palette[0], "#ABCDEF");
         assert_eq!(legacy.hps.line_width, 4.0);
         assert!(!legacy.hps.smooth && legacy.hps.dashed);
         let dual = Config::parse(
@@ -650,7 +651,7 @@ mod tests {
         assert!(styles.swap_axes && styles.dps.dashed && styles.dps.smooth);
         assert!(!styles.hps.dashed && !styles.hps.smooth);
         assert_eq!((styles.dps.line_width, styles.hps.line_width), (6.0, 1.0));
-        assert_eq!(styles.hps.palette, ["#123456"]);
+        assert_eq!(styles.hps.palette[0], "#123456");
     }
 
     #[test]

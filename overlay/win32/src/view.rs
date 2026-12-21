@@ -2229,6 +2229,49 @@ mod tests {
     }
 
     #[test]
+    fn short_healing_palettes_use_the_remaining_hps_slots_before_generated_colors() {
+        let mut board = Board::new(None);
+        for seconds in [0.0, 1.0, 2.0] {
+            let totals = |rate| {
+                (1..=3)
+                    .map(|i| (format!("char_{i}"), seconds * rate))
+                    .collect()
+            };
+            board.push(Sample {
+                seconds,
+                damage: totals(0.0),
+                healing: totals(10.0),
+                ..Default::default()
+            });
+        }
+        for fields in [
+            serde_json::json!({"metric":"hps","enabled":true,"lineWidth":4,"smooth":false,
+                "palette":["#010203","#456789"]}),
+            serde_json::json!({"metric":"hps","palette":["#123456","#234567","#345678"],
+                "hps":{"palette":["#010203","#456789"]}}),
+        ] {
+            let cfg = Config::from_value(serde_json::json!({"widgets":{"curve":fields}})).unwrap();
+            let picture = curve(&board, &cfg.widgets.curve, 1.0, None, &mut Fixed);
+            let colors: Vec<_> = picture
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Line { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                colors,
+                [
+                    Rgba::rgb(1, 2, 3),
+                    Rgba::rgb(0x45, 0x67, 0x89),
+                    Rgba::rgb(0x2D, 0xD4, 0xBF)
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn swapping_axes_moves_labels_and_ticks_without_swapping_strokes() {
         let mut board = Board::new(None);
         for seconds in [0.0, 1.0, 2.0, 3.0] {
