@@ -267,8 +267,7 @@ pub(crate) struct Decoder {
     // While no target is active, retain the last verified (round, frame, time).
     detached_clock: Option<(u64, u32, i64)>,
     classes: Arc<Classes>,
-    /// The objects the previous sample read, fetched first by the next.
-    plan: Vec<(u64, usize)>,
+    plan: FetchPlan,
     /// The singleton store slot that held the garrison manager in the previous sample.
     manager_slot: Option<u64>,
     /// The keys of the counter rows the previous sample read.
@@ -311,8 +310,12 @@ impl Decoder {
         inline_camera: bool,
     ) -> io::Result<Snapshot> {
         let mut verified = None;
-        let mut session = Session::fetch(memory, &self.plan, self.manager_slot);
-        session.row_keys = std::cell::RefCell::new(self.row_keys.take());
+        let session = Session {
+            fetched: Session::fetch(memory, &self.plan.view).into(),
+            manager_slot: self.manager_slot.into(),
+            row_keys: self.row_keys.take().into(),
+            ..Session::default()
+        };
         let result = match self.read(memory, &session, image, inline_camera, &mut verified) {
             Err(error) if torn(&error) => Ok(Snapshot::Skipped),
             result => result,
@@ -467,6 +470,9 @@ impl Decoder {
                 match phase {
                     Phase::Settling => return Ok(self.settle(&battle, None)),
                     Phase::Paused => {}
+                    // PRELOAD and BEGIN cannot establish a new baseline. Keep the
+                    // ended table for comparison when joint defense reaches MAIN.
+                    Phase::Starting => self.tracking = self.tracking.take().filter(|t| t.ended),
                     Phase::Waiting => self.interrupt(&battle, None),
                     _ => self.tracking = None,
                 }
@@ -506,7 +512,10 @@ impl Decoder {
         let controller = battle.identity.controller;
         let mut derived = Vec::new();
         let source = match view {
-            View::Local(_) => first.counter_source(controller, refs.logger, &mut derived)?,
+            View::Local(_) => {
+                session.begin_local(memory, &self.plan.local);
+                first.counter_source(controller, refs.logger, &mut derived)?
+            }
             _ => None,
         };
         let source_trace = Trace(spans(derived.iter()));
@@ -530,6 +539,9 @@ impl Decoder {
                 .tracking
                 .as_mut()
                 .expect("settlement requires a known battle");
+            // A correction after carry-forward arrives under the confirmed HUD
+            // identity, even when the clock and counters at hand belong to the old tick.
+            last.id = id;
             last.ended = true;
             return Ok(Snapshot::Live(Frame {
                 round_marker: self.round,
@@ -559,8 +571,14 @@ impl Decoder {
         }
 
         let previous = previous.filter(|last| {
-            ended || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
+            (ended && last.id == id)
+                || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
         });
+        // A lower settlement is a valid correction within one HUD round, but
+        // cannot prove continuity across a round change or start a group itself.
+        if ended && previous.is_none() {
+            return Ok(self.settle(&battle, Some(id)));
+        }
         let continuing = previous.is_some();
         let round = if continuing {
             self.round
@@ -886,14 +904,20 @@ struct Fetched {
     served: Vec<bool>,
 }
 
-/// One sample's reads. The previous sample read the same objects, so their fields are fetched
-/// up front in one read per span and serve this sample's first reads. Each byte is served
-/// once: reading it again, as every recheck does, reads memory. A stale or failed fetch only
-/// leaves reads to memory. The log plans the next sample and traces derivations.
+/// Never join a view read with data that requires a verified local seat.
+#[derive(Default)]
+struct FetchPlan {
+    view: Vec<(u64, usize)>,
+    local: Vec<(u64, usize)>,
+}
+
+/// Each phase fetches the corresponding spans from the previous poll. Each
+/// byte serves at most one first read. Rechecks always go to memory.
 #[derive(Default)]
 struct Session {
     fetched: std::cell::RefCell<Vec<Fetched>>,
     log: std::cell::RefCell<Vec<Record>>,
+    local_from: std::cell::Cell<Option<usize>>,
     /// The singleton store slot to look for the garrison manager first, then where it was.
     manager_slot: std::cell::Cell<Option<u64>>,
     /// The previous sample's row keys, then this sample's.
@@ -901,9 +925,8 @@ struct Session {
 }
 
 impl Session {
-    fn fetch(memory: &impl Memory, plan: &[(u64, usize)], manager_slot: Option<u64>) -> Self {
-        let fetched = plan
-            .iter()
+    fn fetch(memory: &impl Memory, plan: &[(u64, usize)]) -> Vec<Fetched> {
+        plan.iter()
             .filter_map(|&(start, len)| {
                 let mut bytes = vec![0; len];
                 memory.read(start, &mut bytes).ok()?;
@@ -913,13 +936,12 @@ impl Session {
                     served: vec![false; len],
                 })
             })
-            .collect();
-        Self {
-            fetched: std::cell::RefCell::new(fetched),
-            log: Default::default(),
-            manager_slot: std::cell::Cell::new(manager_slot),
-            row_keys: Default::default(),
-        }
+            .collect()
+    }
+
+    fn begin_local(&self, memory: &impl Memory, plan: &[(u64, usize)]) {
+        self.local_from.set(Some(self.log.borrow().len()));
+        *self.fetched.borrow_mut() = Self::fetch(memory, plan);
     }
 
     fn serve(&self, address: u64, buffer: &mut [u8]) -> bool {
@@ -943,14 +965,19 @@ impl Session {
         self.log.borrow()[from..].to_vec()
     }
 
-    /// Every object this sample read, by address.
-    fn plan(self) -> Vec<(u64, usize)> {
-        let mut plan: Vec<_> = spans(self.log.into_inner().iter())
-            .into_iter()
-            .map(|span| (span.start, span.len))
-            .collect();
-        plan.sort_unstable();
-        plan
+    fn plan(self) -> FetchPlan {
+        let log = self.log.into_inner();
+        let (view, local) = log.split_at(self.local_from.get().unwrap_or(log.len()));
+        let ranges = |records: &[Record]| {
+            spans(records.iter())
+                .into_iter()
+                .map(|span| (span.start, span.len))
+                .collect()
+        };
+        FetchPlan {
+            view: ranges(view),
+            local: ranges(local),
+        }
     }
 }
 
@@ -1009,9 +1036,7 @@ impl<M: Memory> Reader<'_, M> {
             },
             mode_class,
             statics,
-            // Read from memory after the fetch, never served by it: every fetched counter is
-            // then older than this tick, and the recheck finds both unchanged, so a frame is
-            // lost only to a tick between this read and the recheck, not during the fetch.
+            // Read the clock directly before the local fetch and again after the counters.
             tick: self.raw().bytes(statics, CLOCK)?,
             state: field32(&fields, STATE),
             side: field32(&fields, PLAYER_SIDE),
@@ -1592,9 +1617,13 @@ impl<M: Memory> Reader<'_, M> {
         }
         require(pointer(items), "invalid list backing array")?;
         let mut rows = vec![0; ARRAY_DATA as usize + size * count];
-        self.read(items, 0, &mut rows)?;
         if let Some((name, namespace)) = array {
+            self.read(items, 0, &mut rows)?;
             self.class(word64(&rows), name, namespace)?;
+        } else {
+            // Address order is not a version fence. Fetch the mutable counters
+            // only after reading their list head, never from a prefetched span.
+            self.raw().read(items, 0, &mut rows)?;
         }
         require(
             (count as u64..=65_536).contains(&field64(&rows, ARRAY_LENGTH)),
@@ -2419,6 +2448,56 @@ mod tests {
     }
 
     #[test]
+    fn only_continuing_counters_can_finish_a_battle_across_a_hud_change() {
+        for (hud, damage, accepted) in [(12, 1f32, false), (12, 99., true), (11, 1., true)] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            let first = live(&mut decoder, &scene);
+            scene.u32(CENTER + 0x3c, hud);
+            scene.put(FINISHED, &[1]);
+            scene.clock(61, 3 * SECOND);
+            scene.u32(0x1d_000 + LIST_HEAD + 12, 1);
+            scene.u32(VALUES + 4, damage.to_bits());
+            if accepted {
+                let end = live(&mut decoder, &scene);
+                assert!(end.ended);
+                assert_eq!(end.round_marker, first.round_marker);
+                assert_eq!(end.operators["char_example"].physical, f64::from(damage));
+            } else {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        decoder.sample(&scene, IMAGE),
+                        Ok(Snapshot::State(Phase::Settling))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_correction_follows_the_hud_of_an_empty_end_without_changing_groups() {
+        let mut scene = Scene::new();
+        let mut decoder = Decoder::default();
+        let mut history = crate::record::RoundHistory::default();
+        let first = live(&mut decoder, &scene);
+        let marker = first.round_marker;
+        history.observe(first).unwrap();
+        scene.u32(CENTER + 0x3c, 12);
+        scene.put(FINISHED, &[1]);
+        scene.clock(61, 3 * SECOND);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+        let carried = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(carried.frame.ended && carried.counters_carried_forward);
+        assert_eq!(carried.frame.operators["char_example"].physical, 15.5);
+        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+        scene.u32(VALUES + 4, 99f32.to_bits());
+        let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+        assert!(corrected.frame.ended && !corrected.counters_carried_forward);
+        assert_eq!(corrected.frame.round_marker, marker);
+        assert_eq!(corrected.frame.operators["char_example"].physical, 99.);
+    }
+
+    #[test]
     fn an_ended_battle_whose_round_moves_on_during_a_read_skips_it() {
         /// Once the counters are read, the HUD round has advanced.
         struct Advancing<'a>(&'a Scene, Cell<bool>);
@@ -2443,7 +2522,7 @@ mod tests {
         scene.put(FINISHED, &[1]);
         let end = live(&mut decoder, &scene);
         assert!(end.ended && !end.estimated);
-        decoder.plan.clear();
+        decoder.plan = FetchPlan::default();
         assert!(matches!(
             decoder.sample(&Advancing(&scene, Cell::new(false)), IMAGE),
             Ok(Snapshot::Skipped)
@@ -2545,35 +2624,45 @@ mod tests {
 
     #[test]
     fn a_joint_defense_does_not_start_on_the_table_its_battle_ended_with() {
-        let mut scene = Scene::new();
-        let mut decoder = Decoder::default();
-        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
-        live(&mut decoder, &scene);
-        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-        let battle = live(&mut decoder, &scene);
-        scene.put(FINISHED, &[1]);
-        let ended = live(&mut decoder, &scene);
-        assert!(ended.ended && !ended.estimated);
-        assert_eq!(ended.round_marker, battle.round_marker);
+        for begin in [false, true] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            live(&mut decoder, &scene);
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            let battle = live(&mut decoder, &scene);
+            scene.put(FINISHED, &[1]);
+            let ended = live(&mut decoder, &scene);
+            assert!(ended.ended && !ended.estimated);
+            assert_eq!(ended.round_marker, battle.round_marker);
 
-        // The joint defense begins before the game clears the table.
-        scene.put(FINISHED, &[0]);
-        scene.combat(5, 29, 1);
-        scene.clock(90, 3 * SECOND);
-        for _ in 0..2 {
-            assert!(matches!(
-                decoder.sample(&scene, IMAGE),
-                Ok(Snapshot::State(Phase::Starting))
-            ));
+            // The first MAIN can arrive directly, or after a BEGIN with the same stale table.
+            scene.put(FINISHED, &[0]);
+            scene.combat(5, 29, 1);
+            scene.clock(90, 3 * SECOND);
+            if begin {
+                scene.phase(5, 2);
+                assert!(matches!(
+                    decoder.sample(&scene, IMAGE),
+                    Ok(Snapshot::State(Phase::Starting))
+                ));
+                scene.phase(5, 3);
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    decoder.sample(&scene, IMAGE),
+                    Ok(Snapshot::State(Phase::Starting))
+                ));
+            }
+            scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+            let cleared = live(&mut decoder, &scene);
+            assert!(cleared.operators.is_empty());
+            scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+            scene.u32(VALUES + 4, 1f32.to_bits());
+            let defense = live(&mut decoder, &scene);
+            assert_eq!(defense.round_marker, battle.round_marker + 1);
+            assert!(!defense.estimated);
         }
-        scene.u32(0x17_000 + LIST_HEAD + 8, 0);
-        let cleared = live(&mut decoder, &scene);
-        assert!(cleared.operators.is_empty());
-        scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-        scene.u32(VALUES + 4, 1f32.to_bits());
-        let defense = live(&mut decoder, &scene);
-        assert_eq!(defense.round_marker, battle.round_marker + 1);
-        assert!(!defense.estimated);
 
         // Counters that moved on are a battle in progress, as before.
         let mut scene = Scene::new();
@@ -2606,6 +2695,34 @@ mod tests {
             let frame = live(&mut Decoder::default(), &scene);
             assert_eq!(frame.board.unwrap().units.len(), 1);
             assert_eq!(frame.operators["char_example"].healing, 1234.0);
+        }
+    }
+
+    #[test]
+    fn a_warm_fetch_never_reads_the_previous_table_without_a_local_view() {
+        struct Guarded(Scene);
+        impl Memory for Guarded {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                for at in [LOG, ENTRIES, 0x1d_000 + LIST_HEAD, VALUES + 4] {
+                    assert!(!covers(address, bytes, at), "read {at:x} before ownership");
+                }
+                self.0.read(address, bytes)
+            }
+        }
+        for (field, value, expected) in [
+            (OBSERVER + 0x1c, 2, Phase::Spectating),
+            (OBSERVER + 0x24, 2, Phase::Uncertain),
+            (CTRL + PLAYER_SIDE, 0, Phase::Uncertain),
+            (AREA, 26, Phase::Uncertain),
+        ] {
+            let mut scene = Scene::new();
+            let mut decoder = Decoder::default();
+            live(&mut decoder, &scene);
+            scene.u32(field, value);
+            assert!(matches!(
+                decoder.sample_stats(&Guarded(scene), IMAGE),
+                Ok(Snapshot::State(phase)) if phase == expected
+            ));
         }
     }
 
@@ -3584,7 +3701,7 @@ mod tests {
             }
             switch.scene.u32(VALUES + 4, 100f32.to_bits());
             // The race follows the order of first reads, which a fetched plan would reorder.
-            decoder.plan.clear();
+            decoder.plan = FetchPlan::default();
             let first = match placement {
                 Placement::Stable => decoder.sample_stats(&switch, IMAGE),
                 Placement::Moved => decoder.sample_stats(
@@ -3666,9 +3783,9 @@ mod tests {
         let scene = Scene::new();
         let mut decoder = Decoder::default();
         live(&mut decoder, &scene);
-        let fetched = decoder.plan.len() as u64;
+        let fetched = decoder.plan.view.len() as u64;
         assert!(fetched > 0);
-        // Every first read is served from the fetch; the change reaches only the rechecks.
+        // The change follows the view fetch, so only the recheck sees the new seat.
         let later = Later {
             scene: &scene,
             after: fetched,
@@ -3771,7 +3888,7 @@ mod tests {
                 after_damage: Cell::new(false),
             };
             // The race follows the order of first reads, which a fetched plan would reorder.
-            decoder.plan.clear();
+            decoder.plan = FetchPlan::default();
             assert!(
                 matches!(decoder.sample(&racing, IMAGE), Err(error) if error.kind() == ErrorKind::InvalidData)
             );
@@ -3793,7 +3910,7 @@ mod tests {
                 change: flag,
                 after_damage: Cell::new(false),
             };
-            decoder.plan.clear();
+            decoder.plan = FetchPlan::default();
             assert!(matches!(
                 decoder.sample(&racing, IMAGE),
                 Ok(Snapshot::Skipped)
@@ -3803,6 +3920,97 @@ mod tests {
             assert!(end.ended && !end.estimated);
             assert_eq!(end.round_marker, round);
         }
+    }
+
+    #[test]
+    fn a_tick_after_reading_damage_never_publishes_an_old_value_as_a_new_settlement()
+    -> io::Result<()> {
+        use std::{
+            cell::RefCell,
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        struct Finishing {
+            scene: RefCell<Scene>,
+            physical: u64,
+        }
+        impl Memory for Finishing {
+            fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+                let mut scene = self.scene.borrow_mut();
+                scene.read(address, bytes)?;
+                if covers(address, bytes, self.physical) {
+                    scene.u32(0x1d_000 + LIST_HEAD + 12, 1);
+                    scene.clock(61, 3 * SECOND);
+                    scene.u32(self.physical, 99f32.to_bits());
+                    scene.put(FINISHED, &[1]);
+                }
+                Ok(())
+            }
+        }
+
+        for array in [0x10_000, 0x1e_000] {
+            for clear in [false, true] {
+                let mut scene = Scene::new();
+                let mut values = [0; 24];
+                scene.read(VALUES, &mut values)?;
+                scene.list(0x1d_000, array, 6);
+                scene.put(array + ARRAY_DATA, &values);
+                let mut decoder = Decoder::default();
+                scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                let empty = decoder.sample_stats(&scene, IMAGE);
+                scene.u32(0x17_000 + LIST_HEAD + 8, 2);
+                let initial = decoder.sample_stats(&scene, IMAGE);
+                let race = Finishing {
+                    scene: RefCell::new(scene),
+                    physical: array + ARRAY_DATA + 4,
+                };
+                let changed = decoder.sample_stats(&race, IMAGE);
+                let mut scene = race.scene.into_inner();
+                if clear {
+                    scene.u32(0x17_000 + LIST_HEAD + 8, 0);
+                }
+                let end = decoder.sample_stats(&scene, IMAGE);
+                let dir = std::env::temp_dir().join(format!(
+                    "adc-tick-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let mut recorder = crate::Recorder::new(dir.clone())?;
+                let mut stream = crate::Stream::new(1);
+                let mut wire = Vec::new();
+                recorder.apply(crate::Publication::Recording(true), None)?;
+                for sample in [empty, initial, changed, end] {
+                    let _ = stream.dispatch(
+                        crate::worker::classify(sample)?.map(Ok),
+                        |_| Ok(()),
+                        |item| recorder.apply(item, Some(&mut wire)),
+                    )?;
+                }
+                drop(recorder);
+                let archived = fs::read(fs::read_dir(&dir)?.next().unwrap()?.path())?;
+                fs::remove_dir_all(dir)?;
+                assert_eq!(wire, archived);
+                let rows = serde_json::Deserializer::from_slice(&wire)
+                    .into_iter::<serde_json::Value>()
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[0]["frame"], 60);
+                assert_eq!(rows[0]["operators"]["char_example"]["physical"], 15.5);
+                assert_eq!(rows[1]["frame"], 61);
+                assert_eq!(rows[1]["ended"], true);
+                assert_eq!(rows[1]["estimated"], false);
+                assert_eq!(rows[1]["counters_carried_forward"], clear);
+                assert_eq!(
+                    rows[1]["operators"]["char_example"]["physical"],
+                    if clear { 15.5 } else { 99. }
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3863,18 +4071,11 @@ mod tests {
             assert!(!frame.estimated);
             assert_eq!(frame.round_marker, initial);
         }
-        // A tick while the previous sample's bytes are fetched, before this poll reads the
-        // clock, loses nothing: counters still unchanged at the recheck are that tick's.
-        {
-            let mut decoder = Decoder::default();
-            let round = live(&mut decoder, &scene).round_marker;
-            let Ok(Snapshot::Live(frame)) =
-                decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 61), IMAGE)
-            else {
-                panic!("expected the frame of the new tick");
-            };
-            assert_eq!((frame.frame, frame.round_marker), (61, round));
-        }
+        // A tick after reading the values cannot relabel them with the next frame.
+        assert!(matches!(
+            decoder.sample_stats(&update(&scene, VALUES, CLOCK_AT, 0, 61), IMAGE),
+            Ok(Snapshot::Skipped)
+        ));
         // A rewind is still a discontinuity.
         assert!(matches!(
             decoder.sample_stats(&update(&scene, CLOCK_AT, CLOCK_AT, 0, 59), IMAGE),
