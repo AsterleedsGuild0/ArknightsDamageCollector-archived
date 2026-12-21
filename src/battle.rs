@@ -230,6 +230,8 @@ impl CameraTarget {
 }
 
 struct Tracking {
+    // The engagement that supplied the counters. An empty settlement can
+    // advance the HUD without proving that its next table belongs to us.
     id: Engagement,
     identity: Identity,
     side: u32,
@@ -237,7 +239,7 @@ struct Tracking {
     frame: u32,
     time: i64,
     sampled: Instant,
-    ended: bool,
+    settled_at: Option<Engagement>,
     estimated: bool,
     counters: BTreeMap<String, OperatorDamage>,
 }
@@ -370,7 +372,8 @@ impl Decoder {
     fn interrupt(&mut self, battle: &Battle, id: Option<Engagement>) {
         self.interrupted = true;
         if self.tracking.as_ref().is_some_and(|last| {
-            last.identity != battle.identity || id.is_some_and(|id| id != last.id)
+            last.identity != battle.identity
+                || id.is_some_and(|id| id != last.settled_at.unwrap_or(last.id))
         }) {
             self.tracking = None;
         }
@@ -383,7 +386,7 @@ impl Decoder {
         let Some(last) = self.tracking.as_mut() else {
             return Snapshot::State(Phase::Settling);
         };
-        last.ended = true;
+        last.settled_at.get_or_insert(last.id);
         Snapshot::Live(Frame {
             round_marker: self.round,
             frame: last.frame,
@@ -472,7 +475,9 @@ impl Decoder {
                     Phase::Paused => {}
                     // PRELOAD and BEGIN cannot establish a new baseline. Keep the
                     // ended table for comparison when joint defense reaches MAIN.
-                    Phase::Starting => self.tracking = self.tracking.take().filter(|t| t.ended),
+                    Phase::Starting => {
+                        self.tracking = self.tracking.take().filter(|t| t.settled_at.is_some())
+                    }
                     Phase::Waiting => self.interrupt(&battle, None),
                     _ => self.tracking = None,
                 }
@@ -491,7 +496,8 @@ impl Decoder {
         let previous = self.tracking.as_ref().filter(|last| {
             // An ended group is not followed into the next HUD round: its table is no
             // longer trusted there.
-            (last.id == id || (!last.ended && id.continues(last.id)))
+            last.settled_at
+                .map_or_else(|| id.continues(last.id), |end| end == id)
                 && last.identity == battle.identity
                 && (last.side == battle.side || matches!(view, View::Finished(_)))
                 && frame >= last.frame
@@ -502,7 +508,7 @@ impl Decoder {
             recheck_view()?;
             return Ok(self.settle(&battle, Some(id)));
         }
-        if !ended && previous.is_some_and(|last| last.ended) {
+        if !ended && previous.is_some_and(|last| last.settled_at.is_some()) {
             recheck_view()?;
             return Ok(Snapshot::State(Phase::Settling));
         }
@@ -539,10 +545,8 @@ impl Decoder {
                 .tracking
                 .as_mut()
                 .expect("settlement requires a known battle");
-            // A correction after carry-forward arrives under the confirmed HUD
-            // identity, even when the clock and counters at hand belong to the old tick.
-            last.id = id;
-            last.ended = true;
+            // Match later corrections here, but do not relabel the carried counters.
+            last.settled_at = Some(id);
             return Ok(Snapshot::Live(Frame {
                 round_marker: self.round,
                 frame,
@@ -564,7 +568,9 @@ impl Decoder {
             && !ended
             && !operators.is_empty()
             && self.tracking.as_ref().is_some_and(|last| {
-                last.ended && last.id != id && last.source == table && last.counters == operators
+                last.settled_at.is_some_and(|end| end != id)
+                    && last.source == table
+                    && last.counters == operators
             })
         {
             return Ok(Snapshot::State(Phase::Starting));
@@ -574,10 +580,11 @@ impl Decoder {
             (ended && last.id == id)
                 || (last.source.is_none_or(|s| Some(s) == table) && last.continues(&operators))
         });
-        // A lower settlement is a valid correction within one HUD round, but
-        // cannot prove continuity across a round change or start a group itself.
+        // A reset cannot establish cross-HUD continuity. Keep a confirmed
+        // empty end eligible for a later correction, but retire a superseded live group.
         if ended && previous.is_none() {
-            return Ok(self.settle(&battle, Some(id)));
+            self.tracking = self.tracking.take().filter(|t| t.settled_at.is_some());
+            return Ok(Snapshot::State(Phase::Settling));
         }
         let continuing = previous.is_some();
         let round = if continuing {
@@ -717,7 +724,7 @@ impl Decoder {
             frame,
             time,
             sampled,
-            ended,
+            settled_at: ended.then_some(id),
             estimated,
             counters,
         });
@@ -2490,11 +2497,22 @@ mod tests {
         assert!(carried.frame.ended && carried.counters_carried_forward);
         assert_eq!(carried.frame.operators["char_example"].physical, 15.5);
         scene.u32(0x17_000 + LIST_HEAD + 8, 2);
-        scene.u32(VALUES + 4, 99f32.to_bits());
-        let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
-        assert!(corrected.frame.ended && !corrected.counters_carried_forward);
-        assert_eq!(corrected.frame.round_marker, marker);
-        assert_eq!(corrected.frame.operators["char_example"].physical, 99.);
+        scene.u32(VALUES + 4, 1f32.to_bits());
+        assert!(matches!(
+            decoder.sample(&scene, IMAGE),
+            Ok(Snapshot::State(Phase::Settling))
+        ));
+        // Only the first confirmed measurement under HUD 12 must continue HUD 11.
+        for damage in [99f32, 1.] {
+            scene.u32(VALUES + 4, damage.to_bits());
+            let corrected = history.observe(live(&mut decoder, &scene)).unwrap();
+            assert!(corrected.frame.ended && !corrected.counters_carried_forward);
+            assert_eq!(corrected.frame.round_marker, marker);
+            assert_eq!(
+                corrected.frame.operators["char_example"].physical,
+                f64::from(damage)
+            );
+        }
     }
 
     #[test]
