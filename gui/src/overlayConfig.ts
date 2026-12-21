@@ -3,6 +3,13 @@ export const curveMetrics = ['dps', 'hps', 'damage'] as const;
 export const curveSeries = ['operators', 'total'] as const;
 export const statFields = ['damage', 'dps', 'hps', 'share'] as const;
 export type StatFields = Record<(typeof statFields)[number], boolean>;
+export interface CurveStyle {
+  lineWidth: number;
+  smooth: boolean;
+  dashed: boolean;
+  palette: string[];
+}
+
 export interface TextStyle {
   font: string;
   size: number;
@@ -48,12 +55,30 @@ export const overlayDefaults = {
       axis: style(11, false, '#A0A6AC'),
       metric: 'dps' as (typeof curveMetrics)[number],
       dualAxis: false,
+      swapAxes: false,
       series: 'operators' as (typeof curveSeries)[number],
       windowSeconds: 60,
       width: 360,
       height: 160,
+      // Keep the original fields for DPS and cumulative damage.
       lineWidth: 2,
       smooth: true,
+      dashed: false,
+      hps: {
+        lineWidth: 2,
+        smooth: true,
+        dashed: true,
+        palette: [
+          '#4ADE80',
+          '#A3E635',
+          '#2DD4BF',
+          '#FACC15',
+          '#22C55E',
+          '#67E8F9',
+          '#FB7185',
+          '#C084FC',
+        ],
+      },
       palette: [
         '#F24891',
         '#50C5B7',
@@ -156,5 +181,19 @@ export function fillOverlay(raw: Record<string, unknown>): OverlayConfig {
   const curve = config.widgets.curve;
   if (!curveMetrics.includes(curve.metric)) curve.metric = overlayDefaults.widgets.curve.metric;
   if (!curveSeries.includes(curve.series)) curve.series = overlayDefaults.widgets.curve.series;
+  const input = isObject(raw.widgets) ? raw.widgets.curve : undefined;
+  if (isObject(input) && !Object.hasOwn(input, 'hps')) {
+    // Older profiles shared width and smoothing. The old palette also
+    // controlled healing when the chart was set to HPS alone.
+    curve.hps.lineWidth = curve.lineWidth;
+    curve.hps.smooth = curve.smooth;
+    if (!curve.dualAxis && curve.metric === 'hps' && Array.isArray(input.palette)) {
+      curve.hps.palette = display(
+        overlayDefaults.widgets.curve.hps.palette,
+        input.palette,
+        'palette',
+      ) as string[];
+    }
+  }
   return config;
 }

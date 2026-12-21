@@ -252,7 +252,18 @@ pub struct Curve {
     /// The plot area in pixels at scale 1.
     pub width: u32,
     pub height: u32,
+    pub swap_axes: bool,
+    // DPS and cumulative damage retain the original flat JSON keys.
+    #[serde(flatten)]
+    pub dps: CurveStyle,
+    pub hps: CurveStyle,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CurveStyle {
     pub line_width: f32,
+    pub dashed: bool,
     /// Draw each line as a monotone curve through the means of short spans of game time,
     /// rather than straight segments between samples.
     pub smooth: bool,
@@ -332,14 +343,29 @@ impl Default for Config {
                     window_seconds: 60,
                     width: 360,
                     height: 160,
-                    line_width: 2.0,
-                    smooth: true,
-                    palette: [
-                        "#F24891", "#50C5B7", "#49CFF5", "#FF8040", "#FFA74F", "#9534EB",
-                        "#7CB342", "#FFD54F",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
+                    swap_axes: false,
+                    dps: CurveStyle {
+                        line_width: 2.0,
+                        smooth: true,
+                        dashed: false,
+                        palette: [
+                            "#F24891", "#50C5B7", "#49CFF5", "#FF8040", "#FFA74F", "#9534EB",
+                            "#7CB342", "#FFD54F",
+                        ]
+                        .map(String::from)
+                        .into(),
+                    },
+                    hps: CurveStyle {
+                        line_width: 2.0,
+                        smooth: true,
+                        dashed: true,
+                        palette: [
+                            "#4ADE80", "#A3E635", "#2DD4BF", "#FACC15", "#22C55E", "#67E8F9",
+                            "#FB7185", "#C084FC",
+                        ]
+                        .map(String::from)
+                        .into(),
+                    },
                 },
                 heads: Heads {
                     enabled: false,
@@ -365,6 +391,24 @@ impl Config {
     /// as text where a number belongs.
     pub fn from_value(value: Value) -> Result<Self, String> {
         let mut merged = serde_json::to_value(Self::default()).expect("defaults serialize");
+        // Before independent line styles, HPS shared the width and smoothing.
+        // The legacy palette controlled HPS only in single-axis healing mode.
+        if let Some(curve) = value.pointer("/widgets/curve").and_then(Value::as_object)
+            && !curve.contains_key("hps")
+        {
+            let hps = &mut merged["widgets"]["curve"]["hps"];
+            for key in ["lineWidth", "smooth"] {
+                if let Some(v) = curve.get(key) {
+                    hps[key] = v.clone();
+                }
+            }
+            if curve.get("metric").and_then(Value::as_str) == Some("hps")
+                && curve.get("dualAxis").and_then(Value::as_bool) != Some(true)
+                && let Some(palette) = curve.get("palette")
+            {
+                hps["palette"] = palette.clone();
+            }
+        }
         merge(&mut merged, value);
         // Match the GUI's normalization when opening a hand-edited settings file directly.
         for (key, default) in [
@@ -416,9 +460,14 @@ impl Config {
         curve.window_seconds = curve.window_seconds.clamp(10, 600);
         curve.width = curve.width.clamp(120, 1200);
         curve.height = curve.height.clamp(60, 800);
-        curve.line_width = finite(curve.line_width, 2.0).clamp(1.0, 6.0);
-        if curve.palette.is_empty() {
-            curve.palette = Self::default().widgets.curve.palette;
+        for style in [&mut curve.dps, &mut curve.hps] {
+            style.line_width = finite(style.line_width, 2.0).clamp(1.0, 6.0);
+        }
+        if curve.dps.palette.is_empty() {
+            curve.dps.palette = Self::default().widgets.curve.dps.palette;
+        }
+        if curve.hps.palette.is_empty() {
+            curve.hps.palette = Self::default().widgets.curve.hps.palette;
         }
         let heads = &mut w.heads;
         heads.scale = finite(heads.scale, 1.0).clamp(SCALE.0, SCALE.1);
@@ -584,6 +633,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_and_independent_curve_styles_apply_to_the_correct_metric() {
+        let legacy = Config::parse(r##"{"widgets":{"curve":{"metric":"hps","lineWidth":4,"smooth":false,"palette":["#ABCDEF"]}}}"##).unwrap().widgets.curve;
+        assert_eq!(legacy.hps.palette, legacy.dps.palette);
+        assert_eq!(legacy.hps.line_width, 4.0);
+        assert!(!legacy.hps.smooth && legacy.hps.dashed);
+        let dual = Config::parse(
+            r##"{"widgets":{"curve":{"dualAxis":true,"lineWidth":5,"palette":["#123456"]}}}"##,
+        )
+        .unwrap()
+        .widgets
+        .curve;
+        assert_eq!(dual.hps.line_width, 5.0);
+        assert_ne!(dual.hps.palette, dual.dps.palette);
+        let styles = Config::parse(r##"{"widgets":{"curve":{"swapAxes":true,"lineWidth":8,"dashed":true,"hps":{"lineWidth":0,"smooth":false,"dashed":false,"palette":["#123456"]}}}}"##).unwrap().widgets.curve;
+        assert!(styles.swap_axes && styles.dps.dashed && styles.dps.smooth);
+        assert!(!styles.hps.dashed && !styles.hps.smooth);
+        assert_eq!((styles.dps.line_width, styles.hps.line_width), (6.0, 1.0));
+        assert_eq!(styles.hps.palette, ["#123456"]);
+    }
+
+    #[test]
     fn a_partial_object_keeps_each_widgets_own_defaults() {
         let config = Config::parse(
             r##"{"keepSeconds":30,"widgets":{"meter":{"x":0.5,"title":{"size":20}},"curve":{"enabled":true}}}"##,
@@ -622,7 +692,7 @@ mod tests {
         assert_eq!((meter.common.scale, meter.common.opacity), (4.0, 0.1));
         assert_eq!((meter.max_rows, meter.value.size), (1, 72.0));
         assert_eq!(config.widgets.curve.window_seconds, 10);
-        assert_eq!(config.widgets.curve.palette.len(), 8);
+        assert_eq!(config.widgets.curve.dps.palette.len(), 8);
         assert!(Config::parse(r#"{"widgets":{"meter":{"x":"left"}}}"#).is_err());
         assert!(Config::parse(r#"{"widgets":{"curve":{"metric":"fps"}}}"#).is_err());
         assert!(Config::parse("[]").is_err());

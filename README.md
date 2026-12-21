@@ -41,7 +41,11 @@ History keeps each group's last received totals, including a correction delivere
 
 Per-operator charts list all contributors in internal ID order, not by rank. Damage and healing lines keep their own colors across waves, even if an operator leaves and returns. Stopping and restarting collection resets the colors. Extra lines get new colors when the palette runs out. The overlay reduces the legend font for long lists.
 
-A dual-axis chart can show DPS and HPS together. When only one axis has data the title follows its metric. A gap longer than three game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
+In **Settings → Overlay**, select DPS or HPS in the chart settings to change its width, solid or dashed stroke, smooth curves or straight segments, and palette. Saved styles apply to the overlay and to live and history charts. Damage uses the DPS style. Totals use the first color of each palette.
+
+DPS starts on the left with solid lines and HPS on the right with dashed lines. **Swap axes** moves each axis and its operator legend together. A single metric stays on its assigned side. In narrow layouts, the legends sit below the plot on their respective sides.
+
+A gap longer than three game seconds resets the recent-rate baseline. Retain the previous result for 1 to 3600 seconds or set 0 to keep it until the next battle.
 
 When you start the overlay on its own, its collector runs in the background with no terminal input or output, even if you launched the overlay from a terminal. Pass `--allow-uac` to the overlay if you want the collector to be able to ask for consent.
 

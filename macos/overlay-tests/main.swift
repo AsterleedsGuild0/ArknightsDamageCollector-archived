@@ -367,15 +367,12 @@ do {
     for metric in ["dps", "hps", "damage"] {
         config.replace(["widgets": ["curve": ["metric": metric, "series": "total", "palette": ["#FF0000"]]]])
         let picture = overlayCurve(dualHistory, widget: config.widget("curve"), chinese: false)
-        let lines = picture.operations.compactMap { op -> NSColor? in
-            if case let .line(points, color, _, _) = op, points.count > 1 { return color }
+        let colors = picture.operations.compactMap { op -> NSColor? in
+            if case let .line(_, color, _, _, _) = op { return color }
             return nil
         }
-        try expect(lines == [overlayColor("#FF0000")], "Single-axis total \(metric) uses the first palette slot")
-        try expect(picture.operations.contains { op in
-            if case let .fill(_, color, _) = op { return color == overlayColor("#FF0000") }
-            return false
-        }, "The total legend matches the configured line")
+        try expect(colors == [overlayColor("#FF0000"), overlayColor("#FF0000")],
+                   "Single-axis total \(metric) and its legend use the first configured palette slot")
     }
     config.replace([:])
     var dualCurveValues = config.widget("curve").values
@@ -383,24 +380,26 @@ do {
     dualCurveValues["series"] = "operators"
     let dualCurvePic = overlayCurve(dualHistory, widget: OverlayWidget(id: "curve", values: dualCurveValues), chinese: true)
     let dualCurveText = dualCurvePic.operations.compactMap { op -> String? in if case let .text(value, _, _, _) = op { return value }; return nil }
-    let hasDashedHps = dualCurvePic.operations.contains { if case let .line(_, _, _, dashed) = $0 { return dashed }; return false }
-    try expect(dualCurveText.contains("DPS") && dualCurveText.contains("HPS") && dualCurveText.contains("左") && dualCurveText.contains("右") && hasDashedHps,
-               "Dual-axis operator curve draws independent DPS/HPS axes, left/right tags, and dashed HPS lines")
+    let hasDashedHps = dualCurvePic.operations.contains {
+        if case let .line(_, color, stroke, plot, _) = $0 { return plot != nil && color == overlayColor("#4ADE80") && stroke.dashed }
+        return false
+    }
+    try expect(dualCurveText.contains("DPS") && dualCurveText.contains("HPS") && hasDashedHps,
+               "Dual-axis operator curve draws independent DPS/HPS axes and default dashed HPS lines")
 
     let roster = OverlayHistory()
     var wave = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
     wave.rows = (0..<10).map { row("char_\($0)", damage: Double(20 - $0), healing: $0 < 4 ? 10 : 0, rate: 10) }
     roster.observe(wave, now: 1)
-    func legend(_ board: OverlayHistory) -> [(String, NSColor, CGFloat)] {
+    func legend(_ board: OverlayHistory) -> [(String, NSColor, CGFloat, Bool)] {
         let chart = overlayCurve(board, widget: OverlayWidget(id: "curve", values: dualCurveValues), chinese: false)
-        var colors: [NSColor] = []
-        var items: [(String, NSColor, CGFloat)] = []
+        var swatch: NSColor?
+        var items: [(String, NSColor, CGFloat, Bool)] = []
         for op in chart.operations {
             switch op {
-            case let .line(points, color, _, _) where points.count > 1 && points.last!.x - points.first!.x > 20:
-                colors.append(color)
-            case let .text(label, _, style, _) where label.hasPrefix("char_"):
-                if let color = colors.last { items.append((label, color, style.font.pointSize)) }
+            case let .line(_, color, _, nil, _): swatch = color
+            case let .text(label, _, style, align) where label.hasPrefix("char_"):
+                if let swatch { items.append((label, swatch, style.font.pointSize, align == .right)) }
             default: break
             }
         }
@@ -420,9 +419,12 @@ do {
     wave.gameSeconds = 4
     roster.observe(wave, now: 4)
     let reordered = legend(roster)
-    try expect(reordered.count == 15 && reordered.last?.0 == "char_new" &&
-               zip(initial, reordered).allSatisfy { $0.0.0 == $0.1.0 && $0.0.1 == $0.1.1 },
-               "Changing rank does not change the colors of the ID-ordered legend")
+    for side in [false, true] {
+        let before = initial.filter { $0.3 == side }, after = reordered.filter { $0.3 == side }
+        try expect(after.map(\.0) == before.map(\.0) + (side ? [] : ["char_new"]) &&
+                   zip(before, after).allSatisfy { $0.0.1 == $0.1.1 },
+                   "Changing rank preserves ID order and colors within each legend group")
+    }
     wave.round = 2
     wave.rows = [row("char_new", damage: 1, healing: 0, rate: 1)]
     roster.observe(wave, now: 5)
@@ -430,7 +432,8 @@ do {
                "A new round hides absent contributors")
     wave.gameSeconds = 5
     roster.observe(wave, now: 6)
-    try expect(legend(roster).first?.1 == reordered.last?.1, "A solo operator keeps its expanded palette color")
+    try expect(legend(roster).first?.1 == reordered.first { $0.0 == "char_new" }?.1,
+               "A solo operator keeps its expanded palette color")
     wave.round = 3
     wave.rows = [row("char_1", damage: 30, healing: 10, rate: 4), row("char_00", damage: 1, healing: 0, rate: 1)]
     roster.observe(wave, now: 7)
@@ -438,7 +441,8 @@ do {
     roster.observe(wave, now: 8)
     let returned = legend(roster)
     try expect(returned.map { $0.0 } == ["char_00", "char_1", "char_1"] &&
-               returned[1].1 == initial[2].1 && returned[2].1 == initial[3].1,
+               returned[1].1 == initial.first { $0.0 == "char_1" && !$0.3 }?.1 &&
+               returned[2].1 == initial.first { $0.0 == "char_1" && $0.3 }?.1,
                "An earlier ID sorts first without taking a returning operator's damage or healing color")
 
     let onlyHealing = OverlayHistory()
@@ -531,7 +535,7 @@ do {
         if case let .fill(rect, _, 0) = op, rect.height == 1, rect.width > 100 { return rect.maxX }; return nil
     }.first ?? 0
     let maxLineX = shortCurvePic.operations.compactMap { op -> CGFloat? in
-        if case let .line(points, _, _, _) = op { return points.map(\.x).max() }; return nil
+        if case let .line(path, _, _, .some, _) = op { return path.currentPoint.x }; return nil
     }.filter { $0 <= gridRight + 0.5 }.max() ?? 0
     try expect(abs(maxLineX - gridRight) < 1.0,
                "Curve spans full plot width to right axis without leaving an empty future-time void")
@@ -595,6 +599,7 @@ do {
     }
     try expect(nonFiniteMeterText.contains("—") && !nonFiniteMeterText.contains("—/s"),
                "Non-finite rates render as unavailable without a trailing unit suffix")
+    try checkCurveStyles(config, expect: expect)
     try checkDocking(resources: URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent(), expect: expect)
     print("Native overlay: \(checks) assertions passed; synthetic fixtures only")
 } catch { fputs("\(error)\n", stderr); exit(1) }

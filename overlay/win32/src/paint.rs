@@ -10,11 +10,12 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-        BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-        DrawTextW, FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC, GetTextExtentPoint32W, HDC,
-        HFONT, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, ReleaseDC, SelectObject, SetBkMode,
+        BLENDFUNCTION, BS_SOLID, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+        CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+        DeleteObject, DrawTextW, ExtCreatePen, FW_BOLD, FW_NORMAL, FillRect, GdiFlush, GetDC,
+        GetTextExtentPoint32W, HDC, HFONT, LOGBRUSH, OUT_DEFAULT_PRECIS, PS_ENDCAP_FLAT,
+        PS_GEOMETRIC, PS_SOLID, PS_USERSTYLE, Polyline, ReleaseDC, SelectObject, SetBkMode,
         SetTextColor, TRANSPARENT,
     },
     UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
@@ -158,8 +159,28 @@ impl Painter {
                         points,
                         color,
                         width,
+                        dashed,
                     } => {
-                        let pen = CreatePen(PS_SOLID, *width, colorref(over(*color, background)));
+                        let color = colorref(over(*color, background));
+                        // CreatePen ignores cosmetic dash styles on strokes wider than one pixel.
+                        let pen = if *dashed {
+                            let brush = LOGBRUSH {
+                                lbStyle: BS_SOLID,
+                                lbColor: color,
+                                lbHatch: 0,
+                            };
+                            let w = *width as u32;
+                            let pattern = [(3 * w).max(5), (2 * w).max(3)];
+                            ExtCreatePen(
+                                (PS_GEOMETRIC | PS_USERSTYLE | PS_ENDCAP_FLAT) as u32,
+                                w,
+                                &brush,
+                                2,
+                                pattern.as_ptr(),
+                            )
+                        } else {
+                            CreatePen(PS_SOLID, *width, color)
+                        };
                         let old_pen = SelectObject(self.dc, pen);
                         let points: Vec<POINT> =
                             points.iter().map(|&(x, y)| POINT { x, y }).collect();

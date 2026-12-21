@@ -2,7 +2,7 @@
 //! and the configuration. Pure, so it builds and is tested on any host; `paint` draws it.
 use crate::{
     capture::{self, Board},
-    config::{Columns, Curve, Heads, Meter, Metric, Rgba, Series, Status, TextStyle},
+    config::{Columns, Curve, CurveStyle, Heads, Meter, Metric, Rgba, Series, Status, TextStyle},
     text,
 };
 
@@ -86,6 +86,7 @@ pub enum Op {
         points: Vec<(i32, i32)>,
         color: Rgba,
         width: i32,
+        dashed: bool,
     },
 }
 
@@ -167,7 +168,6 @@ const HEALING_ACCENT: Rgba = Rgba::rgb(52, 211, 153);
 const HEALING_TEXT: Rgba = Rgba::rgb(110, 231, 183);
 const DPS_ACCENT: Rgba = Rgba::rgb(122, 162, 255);
 const HPS_ACCENT: Rgba = Rgba::rgb(74, 222, 128);
-const HPS_SECOND: Rgba = Rgba::rgb(163, 230, 53);
 const HEAD_DAMAGE: Rgba = Rgba::rgb(96, 165, 250);
 const COPIES_ACCENT: Rgba = Rgba::rgb(252, 211, 77);
 
@@ -921,8 +921,20 @@ type CurvePoints = Vec<(f64, Option<f64>)>;
 struct CurveEntry {
     label: String,
     color: Rgba,
-    right_axis: bool,
+    healing: bool,
     points: CurvePoints,
+}
+
+fn line_style(cfg: &Curve, healing: bool) -> &CurveStyle {
+    if healing { &cfg.hps } else { &cfg.dps }
+}
+
+struct ChartAxis {
+    ceiling: f64,
+    ticks: [String; 3],
+    width: i32,
+    legend_width: i32,
+    row: i32,
 }
 
 /// A line over time per series, edge-to-edge on observed time, with single or dual DPS/HPS Y-axes.
@@ -963,32 +975,27 @@ pub fn curve(
         window
     };
 
-    let left_ceiling = nice(
-        entries
+    // Keep series identity independent of physical placement, even when only one rate is live.
+    let side = |healing: bool| usize::from(healing != cfg.swap_axes);
+    let mut counts = [0, 0];
+    let mut maxima = [0.0_f64; 2];
+    for entry in &entries {
+        let index = side(entry.healing);
+        counts[index] += 1;
+        maxima[index] = entry
+            .points
             .iter()
-            .filter(|entry| !entry.right_axis)
-            .flat_map(|entry| entry.points.iter().filter_map(|&(_, value)| value))
-            .fold(0.0, f64::max),
-    );
-    let right_ceiling = if dual_active {
-        nice(
-            entries
-                .iter()
-                .filter(|entry| entry.right_axis)
-                .flat_map(|entry| entry.points.iter().filter_map(|&(_, value)| value))
-                .fold(0.0, f64::max),
-        )
-    } else {
-        1.0
-    };
+            .filter_map(|&(_, v)| v)
+            .fold(maxima[index], f64::max);
+    }
 
     // Reserve room for the plot even with large totals on both axes.
     let axis_limit = max_width.map_or(i32::MAX, |width| {
         (width - 2 * pad - 24) / if dual_active { 2 } else { 1 } - y_gap
     });
-    let mut format_tick = |value: f64, is_rate: bool| {
+    let format_tick = |value: f64, measure: &mut dyn Measure| {
         let num = grouped(value);
-        let full = if is_rate {
+        let full = if metric != Metric::Damage {
             text::per_second(&num)
         } else {
             num.clone()
@@ -1003,68 +1010,48 @@ pub fn curve(
         }
         num
     };
-    let left_is_rate = metric != Metric::Damage;
-    let left_top = format_tick(left_ceiling, left_is_rate);
-    let left_mid = format_tick(left_ceiling / 2.0, left_is_rate);
-    let left_zero = format_tick(0.0, left_is_rate);
-    let right_top = format_tick(right_ceiling, true);
-    let right_mid = format_tick(right_ceiling / 2.0, true);
-    let right_zero = format_tick(0.0, true);
-    let left_axis_width = measure
-        .width(&left_top, &axis)
-        .max(measure.width(&left_mid, &axis))
-        .max(measure.width(&left_zero, &axis))
-        .max(if dual_active {
-            measure.width("DPS", &axis_title)
-        } else {
-            0
-        })
-        .min(axis_limit);
-    let right_axis_width = if dual_active {
-        measure
-            .width(&right_top, &axis)
-            .max(measure.width(&right_mid, &axis))
-            .max(measure.width(&right_zero, &axis))
-            .max(measure.width("HPS", &axis_title))
-            .min(axis_limit)
-    } else {
-        0
-    };
-
-    // Shrink the legend, not the axes. Once it reaches a readable minimum,
-    // let the widget grow rather than cutting off operators.
+    let rows = counts[0].max(counts[1]);
     let mut legend_font = axis.clone();
-    let rows = entries.len().max(1) as i32;
     legend_font.px = axis
         .px
-        .min((plot_height * 2 / (3 * rows)).max(px(9.0, scale).max(1)));
-    let tag_font = Font {
-        px: axis_title.px.min(legend_font.px),
-        ..axis_title.clone()
-    };
-    let swatch = (legend_font.px * 2 / 3).max(1);
-    let left_tag = text::left_axis_short();
-    let right_tag = text::right_axis_short();
-    let tag_gap = if dual_active {
-        px(4.0, scale).max(2)
-    } else {
-        0
-    };
-    let tag_width = if dual_active {
-        measure
-            .width(left_tag, &tag_font)
-            .max(measure.width(right_tag, &tag_font))
-            + px(6.0, scale)
-    } else {
-        0
-    };
-    let legend_width = entries
-        .iter()
-        .map(|entry| measure.width(&entry.label, &legend_font))
-        .max()
-        .map_or(0, |label| {
-            gap + swatch + gap / 2 + tag_width + tag_gap + label.min(10 * axis.px)
+        .min((plot_height * 2 / (3 * rows.max(1))).max(px(9.0, scale).max(1)));
+    let swatch = px(18.0, scale).max(3);
+    let mut axes = [0, 1].map(|index| {
+        let ceiling = nice(maxima[index]);
+        let active = dual_active || index == side(metric == Metric::Hps);
+        let ticks = [ceiling, ceiling / 2.0, 0.0].map(|value| {
+            if active {
+                format_tick(value, measure)
+            } else {
+                String::new()
+            }
         });
+        let mut width = 0;
+        if active {
+            for tick in &ticks {
+                width = width.max(measure.width(tick, &axis));
+            }
+            if dual_active {
+                let label = if index == side(true) { "HPS" } else { "DPS" };
+                width = width.max(measure.width(label, &axis_title));
+            }
+            width = width.min(axis_limit.max(1)) + y_gap;
+        }
+        ChartAxis {
+            ceiling,
+            ticks,
+            width,
+            legend_width: 0,
+            row: 0,
+        }
+    });
+    if max_width.is_none() {
+        for entry in &entries {
+            let width = &mut axes[side(entry.healing)].legend_width;
+            let label = measure.width(&entry.label, &legend_font).min(10 * axis.px);
+            *width = (*width).max(label + swatch + gap / 2 + gap);
+        }
+    }
     let estimate_line = max_width.is_some() && board.estimated();
     let badge_height = if estimate_line { title.line() } else { 0 };
     let top_tick_half = axis.line() / 2;
@@ -1073,12 +1060,7 @@ pub fn curve(
     } else {
         top_tick_half + px(2.0, scale)
     };
-    let legend_height = legend_font.line() * entries.len() as i32;
-    let right_margin = if dual_active {
-        y_gap + right_axis_width
-    } else {
-        0
-    };
+    let legend_height = legend_font.line() * rows;
     let title_text = if dual_active {
         text::dual_axis()
     } else {
@@ -1092,24 +1074,16 @@ pub fn curve(
     let stack_limit = max_width.is_some_and(|width| width < header_min_width);
     let title_height = badge_height + title.line() * if stack_limit { 2 } else { 1 };
     let plot_top = pad + title_height + axis_header_height;
-    let width = (pad + left_axis_width + y_gap + plot_width + right_margin + legend_width + pad)
-        .max(header_min_width);
-    let width = max_width.unwrap_or(width);
-    let plot_width = max_width.map_or(plot_width, |w| {
-        (w - 2 * pad - left_axis_width - y_gap - right_margin).max(1)
-    });
+    let [left, right] = axes.each_ref().map(|a| pad + a.width + a.legend_width);
+    let width = max_width.unwrap_or((left + plot_width + right).max(header_min_width));
+    let plot_width = max_width.map_or(plot_width, |w| (w - left - right).max(1));
     let height = if max_width.is_some() {
         plot_top + plot_height + top_tick_half + gap + legend_height + pad
     } else {
         plot_top + (plot_height + top_tick_half).max(legend_height) + pad
     };
     let mut picture = Picture::new(width, height);
-    let plot = rect(
-        pad + left_axis_width + y_gap,
-        plot_top,
-        pad + left_axis_width + y_gap + plot_width,
-        plot_top + plot_height,
-    );
+    let plot = rect(left, plot_top, left + plot_width, plot_top + plot_height);
 
     let mut grid = axis_color;
     grid.a /= 3;
@@ -1119,57 +1093,76 @@ pub fn curve(
             .ops
             .push(Op::Fill(rect(plot.left, y, plot.right, y + 1), grid));
     }
-    if dual_active {
-        picture.ops.push(Op::Fill(
-            rect(plot.left, plot.top, plot.left + 1, plot.bottom),
-            with_alpha(DPS_ACCENT, 128),
-        ));
-        picture.ops.push(Op::Fill(
-            rect(plot.right - 1, plot.top, plot.right, plot.bottom),
-            with_alpha(HPS_ACCENT, 128),
-        ));
-        let axis_title_y = pad + title_height;
-        picture.text(
-            rect(
-                pad,
-                axis_title_y,
-                pad + left_axis_width,
-                axis_title_y + axis_title.line(),
-            ),
-            "DPS".into(),
-            &axis_title,
-            DPS_ACCENT,
-            Align::Right,
-        );
-        picture.text(
-            rect(
+    for (index, column) in axes.iter_mut().enumerate() {
+        if column.width == 0 {
+            continue;
+        }
+        let (x, start, end, align) = if index == 0 {
+            (
+                plot.left,
+                plot.left - column.width,
+                plot.left - y_gap,
+                Align::Right,
+            )
+        } else {
+            (
+                plot.right - 1,
                 plot.right + y_gap,
-                axis_title_y,
-                plot.right + y_gap + right_axis_width,
-                axis_title_y + axis_title.line(),
-            ),
-            "HPS".into(),
-            &axis_title,
-            HPS_ACCENT,
-            Align::Left,
-        );
+                plot.right + column.width,
+                Align::Left,
+            )
+        };
+        let mut color = axis_color;
+        if dual_active {
+            let (label, accent) = if index == side(true) {
+                ("HPS", HPS_ACCENT)
+            } else {
+                ("DPS", DPS_ACCENT)
+            };
+            color = accent;
+            picture.ops.push(Op::Fill(
+                rect(x, plot.top, x + 1, plot.bottom),
+                with_alpha(color, 128),
+            ));
+            let y = pad + title_height;
+            picture.text(
+                rect(start, y, end, y + axis_title.line()),
+                label.into(),
+                &axis_title,
+                color,
+                align,
+            );
+        }
+        for (tick, y, min_lines, tint) in [
+            (0, plot.top, 0, color),
+            (1, plot.top + plot_height / 2, 3, with_alpha(color, 185)),
+            (2, plot.bottom, 2, with_alpha(color, 165)),
+        ] {
+            if plot_height >= axis.line() * min_lines {
+                picture.text(
+                    rect(start, y - top_tick_half, end, y + top_tick_half),
+                    std::mem::take(&mut column.ticks[tick]),
+                    &axis,
+                    tint,
+                    align,
+                );
+            }
+        }
     }
-
-    let line_width = px(cfg.line_width, scale).max(1);
     // A smooth line runs through the mean of each bucket of game time a few pixels wide. Buckets
     // follow the game clock, so they stay put while the plot scrolls, and their length is a power
     // of two, so it changes only when the observed span doubles.
-    let bucket = cfg.smooth.then(|| {
-        let seconds = span * f64::from(px(SMOOTH_PITCH, scale).max(1)) / f64::from(plot_width);
-        2f64.powf(seconds.log2().floor())
-    });
+    let bucket = entries
+        .iter()
+        .any(|e| line_style(cfg, e.healing).smooth)
+        .then(|| {
+            let seconds = span * f64::from(px(SMOOTH_PITCH, scale).max(1)) / f64::from(plot_width);
+            2f64.powf(seconds.log2().floor())
+        });
     let (right, bottom) = (f64::from(plot_width - 1), f64::from(plot_height - 1));
     for entry in &entries {
-        let ceiling = if entry.right_axis {
-            right_ceiling
-        } else {
-            left_ceiling
-        };
+        let style = line_style(cfg, entry.healing);
+        let ceiling = axes[side(entry.healing)].ceiling;
         let place = |(seconds, value): (f64, f64)| {
             (
                 ((seconds - start) / span * right).clamp(0.0, right),
@@ -1184,7 +1177,7 @@ pub fn curve(
             let observed = segment
                 .iter()
                 .filter_map(|&(seconds, value)| Some((seconds, value?)));
-            let line = match bucket {
+            let line = match bucket.filter(|_| style.smooth) {
                 Some(bucket) => monotone(
                     &knots(&observed.collect::<Vec<_>>(), bucket)
                         .into_iter()
@@ -1202,7 +1195,8 @@ pub fn curve(
             picture.ops.push(Op::Line {
                 points,
                 color: entry.color,
-                width: line_width,
+                width: px(style.line_width, scale).max(1),
+                dashed: style.dashed,
             });
         }
     }
@@ -1251,137 +1245,63 @@ pub fn curve(
         Align::Right,
     );
 
-    let left_color = if dual_active { DPS_ACCENT } else { axis_color };
-    picture.text(
-        rect(
-            pad,
-            plot.top - top_tick_half,
-            pad + left_axis_width,
-            plot.top + top_tick_half,
-        ),
-        left_top,
-        &axis,
-        left_color,
-        Align::Right,
-    );
-    if plot_height >= axis.line() * 3 {
-        let mid_y = plot.top + plot_height / 2;
-        picture.text(
-            rect(
-                pad,
-                mid_y - top_tick_half,
-                pad + left_axis_width,
-                mid_y + top_tick_half,
-            ),
-            left_mid,
-            &axis,
-            with_alpha(left_color, 185),
-            Align::Right,
-        );
-    }
-    if plot_height >= axis.line() * 2 {
-        picture.text(
-            rect(
-                pad,
-                plot.bottom - top_tick_half,
-                pad + left_axis_width,
-                plot.bottom + top_tick_half,
-            ),
-            left_zero,
-            &axis,
-            with_alpha(left_color, 165),
-            Align::Right,
-        );
-    }
-
-    if dual_active {
-        let right_x = plot.right + y_gap;
-        picture.text(
-            rect(
-                right_x,
-                plot.top - top_tick_half,
-                right_x + right_axis_width,
-                plot.top + top_tick_half,
-            ),
-            right_top,
-            &axis,
-            HPS_ACCENT,
-            Align::Left,
-        );
-        if plot_height >= axis.line() * 3 {
-            let mid_y = plot.top + plot_height / 2;
-            picture.text(
-                rect(
-                    right_x,
-                    mid_y - top_tick_half,
-                    right_x + right_axis_width,
-                    mid_y + top_tick_half,
-                ),
-                right_mid,
-                &axis,
-                with_alpha(HPS_ACCENT, 185),
-                Align::Left,
-            );
-        }
-        if plot_height >= axis.line() * 2 {
-            picture.text(
-                rect(
-                    right_x,
-                    plot.bottom - top_tick_half,
-                    right_x + right_axis_width,
-                    plot.bottom + top_tick_half,
-                ),
-                right_zero,
-                &axis,
-                with_alpha(HPS_ACCENT, 165),
-                Align::Left,
-            );
-        }
-    }
-
-    let (legend, legend_top) = if max_width.is_some() {
-        (pad, plot.bottom + top_tick_half + gap)
+    let legend_top = if max_width.is_some() {
+        plot.bottom + top_tick_half + gap
     } else {
-        (plot.right + right_margin + gap, plot.top)
+        plot.top
     };
-    for (index, entry) in entries.into_iter().enumerate() {
-        let top = legend_top + legend_font.line() * index as i32;
+    for entry in entries {
+        let index = side(entry.healing);
+        let column = &mut axes[index];
+        let available = if max_width.is_none() {
+            column.legend_width - gap
+        } else if dual_active {
+            (width - 2 * pad - gap) / 2
+        } else {
+            width - 2 * pad
+        };
+        let top = legend_top + legend_font.line() * column.row;
+        column.row += 1;
         let bottom = top + legend_font.line();
-        let middle = top + (legend_font.line() - swatch) / 2;
-        picture.ops.push(Op::Fill(
-            rect(legend, middle, legend + swatch, middle + swatch),
-            entry.color,
-        ));
-        let mut cursor = legend + swatch + gap / 2;
-        if dual_active {
-            let (tag, tag_color) = if entry.right_axis {
-                (right_tag, HPS_ACCENT)
-            } else {
-                (left_tag, DPS_ACCENT)
-            };
+        let start = if index == 0 {
+            pad
+        } else {
+            width - pad - available
+        };
+        let end = start + available;
+        let swatch = swatch.min(available / 2);
+        let (x, label, align) = if index == 0 {
+            (
+                start,
+                rect(start + swatch + gap / 2, top, end, bottom),
+                Align::Left,
+            )
+        } else {
+            (
+                end - swatch,
+                rect(start, top, end - swatch - gap / 2, bottom),
+                Align::Right,
+            )
+        };
+        let style = line_style(cfg, entry.healing);
+        let thickness = px(style.line_width, scale).max(1);
+        let middle = top + (legend_font.line() - thickness) / 2;
+        let mut stroke = |a, b| {
             picture.ops.push(Op::Fill(
-                rect(cursor, top + 1, cursor + tag_width, bottom - 1),
-                with_alpha(tag_color, 44),
-            ));
-            picture.text(
-                rect(cursor, top, cursor + tag_width, bottom),
-                tag.into(),
-                &tag_font,
-                tag_color,
-                Align::Center,
-            );
-            cursor += tag_width + tag_gap;
+                rect(a, middle, b, middle + thickness),
+                entry.color,
+            ))
+        };
+        if style.dashed {
+            let dash = swatch * 2 / 5;
+            stroke(x, x + dash);
+            stroke(x + swatch - dash, x + swatch);
+        } else {
+            stroke(x, x + swatch);
         }
-        let available = width - pad - cursor;
-        let mut name = legend_font.fitted(&entry.label, available, measure);
+        let mut name = legend_font.fitted(&entry.label, label.right - label.left, measure);
         name.px = name.px.max(legend_font.px.min(px(9.0, scale)));
-        picture.text(
-            rect(cursor, top, width - pad, bottom),
-            entry.label,
-            &name,
-            axis_color,
-            Align::Left,
-        );
+        picture.text(label, entry.label, &name, axis_color, align);
     }
     picture
 }
@@ -1468,20 +1388,30 @@ fn series_for(board: &Board, cfg: &Curve) -> (f64, Vec<CurveEntry>, bool, Metric
         entries.push(CurveEntry {
             label: label.to_owned(),
             color,
-            right_axis: cfg.dual_axis && metric == Metric::Hps,
+            healing: metric == Metric::Hps,
             points,
         });
     };
     if cfg.series == Series::Total {
         if cfg.dual_axis {
-            add(None, Metric::Dps, "DPS", DPS_ACCENT);
-            add(None, Metric::Hps, "HPS", HPS_ACCENT);
+            add(
+                None,
+                Metric::Dps,
+                "DPS",
+                Rgba::or(&cfg.dps.palette[0], TEXT),
+            );
+            add(
+                None,
+                Metric::Hps,
+                "HPS",
+                Rgba::or(&cfg.hps.palette[0], TEXT),
+            );
         } else {
             add(
                 None,
                 primary,
                 text::total(),
-                Rgba::or(&cfg.palette[0], TEXT),
+                Rgba::or(&line_style(cfg, primary == Metric::Hps).palette[0], TEXT),
             );
         }
     } else {
@@ -1495,11 +1425,10 @@ fn series_for(board: &Board, cfg: &Curve) -> (f64, Vec<CurveEntry>, bool, Metric
                     continue;
                 }
                 let index = board.chart_colors[axis][key];
-                let color = if cfg.dual_axis && heal {
-                    [HPS_ACCENT, HPS_SECOND].get(index).copied()
-                } else {
-                    cfg.palette.get(index).map(|value| Rgba::or(value, TEXT))
-                };
+                let color = line_style(cfg, heal)
+                    .palette
+                    .get(index)
+                    .map(|value| Rgba::or(value, TEXT));
                 let metric = if heal { Metric::Hps } else { primary };
                 add(
                     Some(key),
@@ -1511,20 +1440,17 @@ fn series_for(board: &Board, cfg: &Curve) -> (f64, Vec<CurveEntry>, bool, Metric
         }
     }
     if cfg.dual_axis {
-        let active = |right| {
+        let active = |healing| {
             entries.iter().any(|entry| {
-                entry.right_axis == right && entry.points.iter().any(|(_, value)| value.is_some())
+                entry.healing == healing && entry.points.iter().any(|(_, value)| value.is_some())
             })
         };
-        let (left, right) = (active(false), active(true));
-        if left && right {
+        let healing = active(true);
+        if active(false) && healing {
             return (start, entries, true, primary);
         }
-        entries.retain(|entry| entry.right_axis == right);
-        if right {
-            for entry in &mut entries {
-                entry.right_axis = false;
-            }
+        entries.retain(|entry| entry.healing == healing);
+        if healing {
             return (start, entries, false, Metric::Hps);
         }
     }
@@ -2092,7 +2018,7 @@ mod tests {
         let board = Board::sample();
         let mut curve = Config::default().widgets.curve;
         curve.window_seconds = 30;
-        curve.palette.truncate(3);
+        curve.dps.palette.truncate(3);
         let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
         // Four contributors even with just three configured colors.
@@ -2162,23 +2088,21 @@ mod tests {
                     } if text.starts_with("char_") => {
                         assert!(font.px < cfg.axis.size as i32);
                         assert!(rect.bottom <= chart.height);
-                        Some((text.clone(), rect.top))
+                        Some(text.clone())
                     }
                     _ => None,
                 })
                 .collect();
             assert_eq!(colors.len(), legend.len());
-            let swatches: Vec<_> = chart
-                .ops
-                .iter()
-                .filter_map(|op| match op {
-                    Op::Fill(rect, color) if rect.right - rect.left == rect.bottom - rect.top => {
-                        Some(*color)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(swatches, colors);
+            // Each line has a matching legend sample, including a split stroke for HPS.
+            for color in &colors {
+                assert!(
+                    chart
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::Fill(_, c) if c == color))
+                );
+            }
             for (i, color) in colors.iter().enumerate() {
                 assert!(!colors[..i].contains(color));
             }
@@ -2193,7 +2117,7 @@ mod tests {
         board.push(sample(6.0, true, 11));
         let extended = slots(&board);
         assert_eq!(&extended[..14], &initial);
-        assert_eq!(extended[14].0.0, text::operator("char_10"));
+        assert_eq!(extended[14].0, text::operator("char_10"));
         let now = std::time::Instant::now();
         board.follow(event(1, 2, Phase::Capturing), now);
         board.push(Sample {
@@ -2305,6 +2229,86 @@ mod tests {
     }
 
     #[test]
+    fn swapping_axes_moves_labels_and_ticks_without_swapping_strokes() {
+        let mut board = Board::new(None);
+        for seconds in [0.0, 1.0, 2.0, 3.0] {
+            board.push(Sample {
+                seconds,
+                damage: [
+                    ("char_hit".into(), seconds * 100.0),
+                    ("char_cure".into(), 0.0),
+                ]
+                .into(),
+                healing: [("char_cure".into(), seconds * 20.0)].into(),
+                ..Default::default()
+            });
+        }
+        let mut cfg = Config::default().widgets.curve;
+        cfg.dual_axis = true;
+        cfg.dps.line_width = 4.0;
+        cfg.dps.dashed = true;
+        cfg.dps.smooth = false;
+        cfg.dps.palette[0] = "#AA1122".into();
+        cfg.hps.line_width = 1.0;
+        cfg.hps.dashed = false;
+        cfg.hps.palette[0] = "#11BB33".into();
+        for swap in [false, true] {
+            cfg.swap_axes = swap;
+            for width in [None, Some(144)] {
+                for series in [Series::Operators, Series::Total] {
+                    cfg.series = series;
+                    let chart = curve(&board, &cfg, 1.0, width, &mut Fixed);
+                    for (healing, name, tick, expected, dashed, thickness) in [
+                        (false, "char_hit", "100", Rgba::rgb(170, 17, 34), true, 4),
+                        (true, "char_cure", "20", Rgba::rgb(17, 187, 51), false, 1),
+                    ] {
+                        let points = chart
+                            .ops
+                            .iter()
+                            .find_map(|op| match op {
+                                Op::Line {
+                                    color,
+                                    width,
+                                    dashed: pattern,
+                                    points,
+                                } if *color == expected => {
+                                    assert_eq!((*pattern, *width), (dashed, thickness));
+                                    Some(points)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        let right = healing != swap;
+                        let bounds = |label: &str| {
+                            chart
+                                .ops
+                                .iter()
+                                .find_map(|op| match op {
+                                    Op::Text { text, rect, .. } if text == label => Some(*rect),
+                                    _ => None,
+                                })
+                                .unwrap()
+                        };
+                        let tick = bounds(&text::per_second(tick));
+                        assert_eq!(tick.left >= points.last().unwrap().0, right);
+                        if series == Series::Operators {
+                            let label = bounds(text::operator(name));
+                            if width.is_some() {
+                                assert!(label.top > points[0].1);
+                                assert_eq!(label.left >= chart.width / 2, right);
+                            } else if right {
+                                assert!(label.left > tick.right);
+                            } else {
+                                assert!(label.right < tick.left);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dual_preset_labels_the_only_series_by_its_actual_metric() {
         let mut board = Board::new(None);
         for seconds in [1.0, 2.0] {
@@ -2319,10 +2323,22 @@ mod tests {
         cfg.series = Series::Operators;
         cfg.dual_axis = true;
         cfg.metric = Metric::Damage;
-        let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
-        assert!(texts(&picture).contains(&"HPS"));
-        assert!(!texts(&picture).contains(&"DPS"));
-        assert!(!texts(&picture).contains(&text::dual_axis()));
+        for swap in [false, true] {
+            cfg.swap_axes = swap;
+            let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
+            assert!(texts(&picture).contains(&"HPS"));
+            assert!(!texts(&picture).contains(&"DPS"));
+            assert!(!texts(&picture).contains(&text::dual_axis()));
+            for label in [text::operator("char_medic"), &text::per_second("100")] {
+                assert!(
+                    picture
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, Op::Text { text, rect, .. }
+                    if text == label && (rect.right < picture.width / 2) == swap))
+                );
+            }
+        }
     }
 
     #[test]
@@ -2338,8 +2354,15 @@ mod tests {
         assert!(labels.contains(&"DPS"));
         assert!(labels.contains(&"HPS"));
         assert!(labels.contains(&text::dual_axis()));
-        assert!(labels.contains(&text::left_axis_short()));
-        assert!(labels.contains(&text::right_axis_short()));
+        for op in &picture.ops {
+            if let Op::Text { rect, text, .. } = op {
+                match text.as_str() {
+                    "DPS" => assert!(rect.right <= drawn[0][0].0),
+                    "HPS" => assert!(rect.left > drawn[0].last().unwrap().0),
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]
@@ -2348,7 +2371,7 @@ mod tests {
         curve.series = Series::Total;
         curve.metric = Metric::Damage;
         curve.dual_axis = false;
-        curve.palette[0] = "#FF0000".into();
+        curve.dps.palette[0] = "#FF0000".into();
         let board = Board::sample();
         let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
@@ -2389,7 +2412,7 @@ mod tests {
         let mut cfg = Config::default().widgets.curve;
         cfg.series = Series::Total;
         let mut draw = |smooth| {
-            cfg.smooth = smooth;
+            cfg.dps.smooth = smooth;
             let picture = super::curve(&board, &cfg, 1.0, None, &mut Fixed);
             let drawn = lines(&picture);
             assert_eq!(drawn.len(), 1);

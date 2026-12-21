@@ -250,7 +250,10 @@ const zhCN: Messages = {
     height: '图表高度（像素）',
     lineWidth: '线宽（像素）',
     smooth: '平滑曲线',
-    smoothHint: '按每一小段游戏时间的平均值画成曲线，不出现突然的跳变',
+    dashed: '虚线',
+    swapAxes: '交换左右轴（左 HPS，右 DPS）',
+    curveStyleHint:
+      '线型、配色和轴位置也用于实时页和历史记录。累计伤害沿用 DPS 样式，合计曲线使用各自的第一种颜色。',
     palette: '曲线颜色',
     line: '曲线 {number}',
     offsetY: '额外抬高（像素）',

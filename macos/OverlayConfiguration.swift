@@ -57,6 +57,21 @@ final class OverlayConfiguration {
     }
 
     func replace(_ input: [String: Any]) {
+        var input = input
+        if var widgets = input["widgets"] as? [String: Any],
+           var curve = widgets["curve"] as? [String: Any], curve["hps"] == nil {
+            // A legacy single HPS chart used the flat palette; dual charts did not.
+            // Copy raw fields before normalization so invalid slots use HPS defaults.
+            var healing: [String: Any] = [:]
+            healing["lineWidth"] = curve["lineWidth"]
+            healing["smooth"] = curve["smooth"]
+            let dual = curve["dualAxis"] as? NSNumber
+            let explicitlyDual = dual.map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+            if curve["metric"] as? String == "hps", !explicitlyDual { healing["palette"] = curve["palette"] }
+            curve["hps"] = healing
+            widgets["curve"] = curve
+            input["widgets"] = widgets
+        }
         value = normalized(defaults, input, "") as? [String: Any] ?? defaults
     }
 

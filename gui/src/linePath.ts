@@ -54,14 +54,16 @@ export function smoothingBucket(span: number, width: number, pitch: number): num
  * SVG path data for a line through `points`, which increase in time: Steffen's monotone cubic.
  * Between two points it stays within their values, so a rate never dips below zero, bulges
  * above a peak or turns back. With a `bucket` of game seconds, it runs through the mean of each
- * bucket instead of every point, between the exact first and last points.
+ * bucket instead of every point, between the exact first and last points. With smoothing
+ * disabled, join the original samples with straight segments without bucketing.
  */
-export function linePath(points: LinePoint[], bucket = 0): string {
-  const at = bucket > 0 && points.length > 2 ? knots(points, bucket) : points;
+export function linePath(points: LinePoint[], bucket = 0, smooth = true): string {
+  const at = smooth && bucket > 0 && points.length > 2 ? knots(points, bucket) : points;
   const straight = () =>
     at.map((p, i) => `${i === 0 ? 'M' : 'L'}${digits(p.x)} ${digits(p.y)}`).join(' ');
+  if (!smooth || at.length < 3) return straight();
   const widths = at.slice(1).map((p, k) => p.x - at[k].x);
-  if (at.length < 3 || widths.some((h) => !(h > 0))) return straight();
+  if (widths.some((h) => !(h > 0))) return straight();
   const slopes = widths.map((h, k) => (at[k + 1].y - at[k].y) / h);
   const tangents = at.map(() => 0);
   for (let k = 1; k < at.length - 1; k++) {

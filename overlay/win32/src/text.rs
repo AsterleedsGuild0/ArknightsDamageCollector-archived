@@ -194,14 +194,6 @@ pub fn dual_axis() -> &'static str {
     text!("DPS / HPS", "DPS / HPS 双轴")
 }
 
-pub fn left_axis_short() -> &'static str {
-    text!("L", "左")
-}
-
-pub fn right_axis_short() -> &'static str {
-    text!("R", "右")
-}
-
 pub fn copies_badge(count: usize) -> String {
     text!(format!("×{count} combined"), format!("×{count} 合并"))
 }

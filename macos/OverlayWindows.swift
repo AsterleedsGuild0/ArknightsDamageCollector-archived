@@ -149,8 +149,8 @@ final class NativeOverlay {
     private func refresh() {
         guard configured, let game = locateGame() else { hideAll(); return }
         // A move only changes anchors and fitting widths. The natural drawing
-        // scale depends on the client height and survives horizontal dragging.
-        if self.game?.frame.height != game.frame.height { version += 1 }
+        // scale depends on client height; chart legend placement also depends on width.
+        if self.game?.frame.size != game.frame.size { version += 1 }
         self.game = game
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let focusAllowed = front == game.pid || (editing && (front == parentPID || front == getpid()))
@@ -189,7 +189,8 @@ final class NativeOverlay {
         let source = examples ? preview : history
         switch widget.id {
         case "meter": return overlayMeter(source.latest, widget: widget, chinese: chinese, maxWidth: width)
-        case "curve": return overlayCurve(source, widget: widget, chinese: chinese, maxWidth: width)
+        case "curve": return overlayCurve(source, widget: widget, chinese: chinese,
+                                          maxWidth: width, availableWidth: game.frame.width)
         default:
             let status = examples ? overlayLabel("preview", chinese: chinese) :
                 [overlayLabel(history.latest.phase, chinese: chinese),
