@@ -12,6 +12,34 @@ export interface LiveTrendPoint {
   operators: Record<string, { dps: number | null; hps: number | null }>;
 }
 
+// The two palettes belong to a producer session, not to a wave or rate window.
+// Indices are append-only, so history can share them without recoloring old lines.
+export interface TrendColors {
+  sessionId: number;
+  dps: Map<string, number>;
+  hps: Map<string, number>;
+}
+
+function newColors(sessionId: number): TrendColors {
+  return { sessionId, dps: new Map(), hps: new Map() };
+}
+
+function assignColors(colors: TrendColors, { rows }: LiveSnapshot) {
+  for (const rate of ['dps', 'hps'] as const) {
+    const palette = colors[rate];
+    let newcomers: string[] | undefined;
+    for (const row of rows) {
+      if ((rate === 'dps' ? row.total : (row.healing ?? 0)) > 0 && !palette.has(row.id)) {
+        (newcomers ??= []).push(row.id);
+      }
+    }
+    if (newcomers) {
+      for (const id of newcomers.sort()) palette.set(id, palette.size);
+    }
+  }
+  return colors;
+}
+
 export interface OperatorPeak {
   dps: number | null;
   hps: number | null;
@@ -51,6 +79,7 @@ export interface LiveRoundRecord {
   round: number;
   snapshot: LiveSnapshot;
   trend: LiveTrendPoint[];
+  trendColors: TrendColors;
   peakDps: number | null;
   peakHps: number | null;
   operatorPeaks: Record<string, OperatorPeak>;
@@ -159,6 +188,7 @@ export const useLiveStore = defineStore('live', () => {
     board: null,
   });
   const trend = shallowRef<LiveTrendPoint[]>([]);
+  const trendColors = shallowRef(newColors(0));
   const peakDps = ref<number | null>(null);
   const peakHps = ref<number | null>(null);
   const operatorPeaks = shallowRef<Record<string, OperatorPeak>>({});
@@ -242,6 +272,16 @@ export const useLiveStore = defineStore('live', () => {
     };
   }
 
+  function colorsFor(value: LiveSnapshot) {
+    // A whole wave can arrive as an archive before the first visible sample.
+    const colors =
+      trendColors.value.sessionId === value.sessionId
+        ? trendColors.value
+        : retainedRounds.value.find((item) => item.snapshot.sessionId === value.sessionId)
+            ?.trendColors;
+    return assignColors(colors ?? newColors(value.sessionId), value);
+  }
+
   function recordTrend(prev: LiveSnapshot, next: LiveSnapshot) {
     const changedRound = next.sessionId !== prev.sessionId || next.round !== prev.round;
     const clockReset =
@@ -301,6 +341,7 @@ export const useLiveStore = defineStore('live', () => {
         }
       }
     }
+    trendColors.value = held ? assignColors(held.trendColors, next) : colorsFor(next);
     if (next.phase !== 'live' || next.rows.length === 0) {
       const result = correctedEndpoint(measurements(), next);
       peakDps.value = result.peakDps;
@@ -416,6 +457,7 @@ export const useLiveStore = defineStore('live', () => {
         rows: value.rows.map((row) => ({ ...row, recentDps: null, recentHps: null })),
       },
       trend: recentPoints(retained?.trend ?? [], value),
+      trendColors: colorsFor(value),
       peakDps: retained?.peakDps ?? null,
       peakHps: retained?.peakHps ?? null,
       operatorPeaks: retained?.operatorPeaks ?? {},
@@ -506,6 +548,7 @@ export const useLiveStore = defineStore('live', () => {
     isMacos,
     snapshot,
     trend,
+    trendColors,
     peakDps,
     peakHps,
     operatorPeaks,

@@ -20,7 +20,7 @@ import { errorText } from '../i18n';
 import { linePath, smoothingBucket, type LinePoint } from '../linePath';
 import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
 
-import { useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
+import { operatorLines, useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
 
 type TrendMode = 'team' | 'operators';
 
@@ -41,7 +41,7 @@ interface TrendSeries {
   strokes: string[];
   areas: string[];
   points: { index: number; x: number; y: number; value: number }[];
-  peak: number;
+  peak: number | null;
 }
 
 const { t, locale } = useI18n();
@@ -440,10 +440,14 @@ const PLOT_TOP = 22;
 const PLOT_BOTTOM = 146;
 const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
 
-const operatorPaletteLight = ['#3949ab', '#e65100', '#7b1fa2', '#0277bd', '#d81b60'];
-const operatorPaletteDark = ['#8c9eff', '#ffb74d', '#ce93d8', '#4fc3f7', '#f06292'];
-const healerPaletteLight = ['#1b7f4b', '#00897b'];
-const healerPaletteDark = ['#4ade80', '#2dd4bf'];
+const operatorDefs = computed(() =>
+  operatorLines(
+    selectedRecord.value?.trendColors ?? live.trendColors,
+    viewSnapshot.value.rows,
+    metric.value,
+    isDark.value,
+  ),
+);
 
 function buildTrendChart(mode: TrendMode) {
   const points = viewTrend.value;
@@ -493,63 +497,36 @@ function buildTrendChart(mode: TrendMode) {
       });
       rightAxisTitle = 'HPS';
     }
-  } else if (metric.value === 'all') {
-    const dmgPalette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
-    const healPalette = isDark.value ? healerPaletteDark : healerPaletteLight;
-    const topDamage = [...viewSnapshot.value.rows]
-      .filter((row) => row.total > 0)
-      .sort((a, b) => b.total - a.total || a.id.localeCompare(b.id))
-      .slice(0, 3);
-    const topHeal = [...viewSnapshot.value.rows]
-      .filter((row) => (row.healing ?? 0) > 0)
-      .sort((a, b) => (b.healing ?? 0) - (a.healing ?? 0) || a.id.localeCompare(b.id))
-      .slice(0, 2);
-
-    const damageDefs: RawSeries[] = topDamage.map((row, idx) => ({
-      id: `dps-${row.id}`,
-      label: row.name,
-      color: dmgPalette[idx % dmgPalette.length],
-      axis: 'left',
-      pick: (p) => p.operators[row.id]?.dps ?? null,
-    }));
-    const healDefs: RawSeries[] = topHeal.map((row, idx) => ({
-      id: `hps-${row.id}`,
-      label: `${row.name} (HPS)`,
-      color: healPalette[idx % healPalette.length],
-      axis: damageDefs.length > 0 ? 'right' : 'left',
-      dashed: damageDefs.length > 0,
-      pick: (p) => p.operators[row.id]?.hps ?? null,
-    }));
-    defs = [...damageDefs, ...healDefs];
-    if (damageDefs.length > 0 && healDefs.length > 0) {
+  } else {
+    const lines = operatorDefs.value;
+    const hasRate = (rate: 'dps' | 'hps') =>
+      lines.some(
+        (line) =>
+          line.rate === rate && points.some((p) => Number.isFinite(p.operators[line.id]?.[rate])),
+      );
+    const hasDamage = hasRate('dps');
+    const hasHealing = hasRate('hps');
+    if (hasDamage && hasHealing) {
       rightAxisTitle = 'HPS';
-    } else if (damageDefs.length === 0 && healDefs.length > 0) {
+    } else if (hasHealing) {
       leftAxisTitle = 'HPS';
       leftAxisColor = hpsColor;
     }
-  } else {
-    const useHealing = metric.value === 'healing';
-    leftAxisTitle = useHealing ? 'HPS' : 'DPS';
-    leftAxisColor = useHealing ? hpsColor : dpsColor;
-    const palette = isDark.value ? operatorPaletteDark : operatorPaletteLight;
-    const topRows = [...viewSnapshot.value.rows]
-      .filter((row) => (useHealing ? (row.healing ?? 0) > 0 : row.total > 0))
-      .sort((a, b) =>
-        useHealing
-          ? (b.healing ?? 0) - (a.healing ?? 0) || a.id.localeCompare(b.id)
-          : b.total - a.total || a.id.localeCompare(b.id),
-      )
-      .slice(0, 5);
-    defs = topRows.map((row, idx) => ({
-      id: row.id,
-      label: row.name,
-      color: palette[idx % palette.length],
-      axis: 'left',
-      pick: (p) => {
-        const entry = p.operators[row.id];
-        return entry ? (useHealing ? entry.hps : entry.dps) : null;
-      },
-    }));
+    // Keep late contributors on every active axis, even before their first
+    // rate. Their legend shows a dash, without inventing a point or peak.
+    defs = lines
+      .filter(({ rate }) => (rate === 'hps' ? hasHealing : hasDamage))
+      .map(({ id, name, rate, color }) => {
+        const right = hasDamage && rate === 'hps';
+        return {
+          id: `${rate}-${id}`,
+          label: right ? `${name} (HPS)` : name,
+          color,
+          axis: right ? 'right' : 'left',
+          dashed: right,
+          pick: (p) => p.operators[id]?.[rate] ?? null,
+        };
+      });
   }
 
   let leftMax = 0;
@@ -622,10 +599,10 @@ function buildTrendChart(mode: TrendMode) {
         strokes,
         areas,
         points: plotted,
-        peak,
+        peak: plotted.length ? peak : null,
       };
     })
-    .filter((item) => item.points.length > 0);
+    .filter((item) => mode === 'operators' || item.points.length > 0);
 
   if (series.length === 0) return null;
 
@@ -1324,7 +1301,13 @@ async function copyBattleSummary() {
               {{ hoveredReadout.secondsLabel }}
             </span>
           </div>
-          <div v-if="trendChart" class="d-flex align-center flex-wrap ga-3 text-caption tabular">
+          <div
+            v-if="trendChart"
+            class="text-caption tabular"
+            :class="
+              trendMode === 'operators' ? 'trend-legend' : 'd-flex align-center flex-wrap ga-3'
+            "
+          >
             <template v-if="hoveredReadout">
               <span v-for="entry in hoveredReadout.entries" :key="entry.id" class="legend-item">
                 <span
@@ -1334,7 +1317,7 @@ async function copyBattleSummary() {
                     borderColor: entry.color,
                   }"
                 />
-                <span>{{ entry.label }}</span>
+                <span class="trend-name" :title="entry.label">{{ entry.label }}</span>
                 <span v-if="trendChart.dualAxis" class="axis-tag">{{
                   t(entry.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
                 }}</span>
@@ -1350,7 +1333,7 @@ async function copyBattleSummary() {
                     borderColor: s.color,
                   }"
                 />
-                <span>{{ s.label }}</span>
+                <span class="trend-name" :title="s.label">{{ s.label }}</span>
                 <span v-if="trendChart.dualAxis" class="axis-tag">{{
                   t(s.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
                 }}</span>
@@ -2409,6 +2392,32 @@ async function copyBattleSummary() {
   border-radius: 999px;
   background: rgba(var(--v-theme-primary), 0.12);
   color: rgb(var(--v-theme-primary));
+}
+
+.trend-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  width: 100%;
+  gap: 4px 12px;
+}
+
+.trend-legend .legend-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  row-gap: 0;
+}
+
+/* Keep the same row height when hovering replaces the peak with a sample. */
+.trend-legend .legend-item > :last-child {
+  grid-column: 2 / -1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.trend-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .trend-svg {

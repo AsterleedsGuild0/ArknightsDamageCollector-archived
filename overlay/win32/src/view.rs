@@ -1,11 +1,10 @@
 //! What each widget shows: a picture made of drawing operations in pixels, built from the board
 //! and the configuration. Pure, so it builds and is tested on any host; `paint` draws it.
 use crate::{
-    capture::{self, Board, Sample, Totals},
+    capture::{self, Board},
     config::{Columns, Curve, Heads, Meter, Metric, Rgba, Series, Status, TextStyle},
     text,
 };
-use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -952,99 +951,7 @@ pub fn curve(
         px(cfg.height as f32, scale).max(1),
     );
     let window = f64::from(cfg.window_seconds).max(1.0);
-    let palette: Vec<Rgba> = cfg
-        .palette
-        .iter()
-        .map(|color| Rgba::or(color, TEXT))
-        .collect();
-    let total_mode = cfg.series == Series::Total;
-
-    let (start, entries, dual_active, metric) = if cfg.dual_axis {
-        let dps_limit = if total_mode { 1 } else { 3.min(palette.len()) };
-        let hps_limit = if total_mode { 1 } else { 2 };
-        let (dps_start, dps_lines) = series_for(
-            board.samples(),
-            Metric::Dps,
-            cfg.series,
-            cfg.window_seconds,
-            dps_limit,
-        );
-        let (hps_start, hps_lines) = series_for(
-            board.samples(),
-            Metric::Hps,
-            cfg.series,
-            cfg.window_seconds,
-            hps_limit,
-        );
-        let start = if dps_lines.is_empty() {
-            hps_start
-        } else if hps_lines.is_empty() {
-            dps_start
-        } else {
-            dps_start.min(hps_start)
-        };
-        let has_right = hps_lines
-            .iter()
-            .any(|(_, pts)| pts.iter().any(|(_, value)| value.is_some()));
-        let has_left = dps_lines
-            .iter()
-            .any(|(_, pts)| pts.iter().any(|(_, value)| value.is_some()));
-        let dual_active = has_left && has_right;
-        let metric = if has_right && !has_left {
-            Metric::Hps
-        } else {
-            Metric::Dps
-        };
-        let mut entries = Vec::new();
-        for (index, (label, points)) in dps_lines
-            .into_iter()
-            .filter(|_| metric != Metric::Hps)
-            .enumerate()
-        {
-            entries.push(CurveEntry {
-                label: if total_mode { "DPS".into() } else { label },
-                color: if total_mode {
-                    DPS_ACCENT
-                } else {
-                    palette[index % palette.len()]
-                },
-                right_axis: false,
-                points,
-            });
-        }
-        if has_right {
-            let hps_colors = [HPS_ACCENT, HPS_SECOND];
-            for (index, (label, points)) in hps_lines.into_iter().enumerate() {
-                entries.push(CurveEntry {
-                    label: if total_mode { "HPS".into() } else { label },
-                    color: hps_colors[index % hps_colors.len()],
-                    right_axis: dual_active,
-                    points,
-                });
-            }
-        }
-        (start, entries, dual_active, metric)
-    } else {
-        let (start, lines) = series_for(
-            board.samples(),
-            cfg.metric,
-            cfg.series,
-            cfg.window_seconds,
-            palette.len(),
-        );
-        let entries = lines
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, points))| CurveEntry {
-                label,
-                color: palette[index % palette.len()],
-                right_axis: false,
-                points,
-            })
-            .collect();
-        (start, entries, false, cfg.metric)
-    };
-
+    let (start, entries, dual_active, metric) = series_for(board, cfg);
     let latest = entries
         .iter()
         .flat_map(|entry| entry.points.iter().map(|&(seconds, _)| seconds))
@@ -1124,7 +1031,18 @@ pub fn curve(
         0
     };
 
-    let swatch = (axis.px * 2 / 3).max(1);
+    // Shrink the legend, not the axes. Once it reaches a readable minimum,
+    // let the widget grow rather than cutting off operators.
+    let mut legend_font = axis.clone();
+    let rows = entries.len().max(1) as i32;
+    legend_font.px = axis
+        .px
+        .min((plot_height * 2 / (3 * rows)).max(px(9.0, scale).max(1)));
+    let tag_font = Font {
+        px: axis_title.px.min(legend_font.px),
+        ..axis_title.clone()
+    };
+    let swatch = (legend_font.px * 2 / 3).max(1);
     let left_tag = text::left_axis_short();
     let right_tag = text::right_axis_short();
     let tag_gap = if dual_active {
@@ -1134,15 +1052,15 @@ pub fn curve(
     };
     let tag_width = if dual_active {
         measure
-            .width(left_tag, &axis_title)
-            .max(measure.width(right_tag, &axis_title))
+            .width(left_tag, &tag_font)
+            .max(measure.width(right_tag, &tag_font))
             + px(6.0, scale)
     } else {
         0
     };
     let legend_width = entries
         .iter()
-        .map(|entry| measure.width(&entry.label, &axis))
+        .map(|entry| measure.width(&entry.label, &legend_font))
         .max()
         .map_or(0, |label| {
             gap + swatch + gap / 2 + tag_width + tag_gap + label.min(10 * axis.px)
@@ -1155,7 +1073,7 @@ pub fn curve(
     } else {
         top_tick_half + px(2.0, scale)
     };
-    let legend_height = axis.line() * entries.len() as i32;
+    let legend_height = legend_font.line() * entries.len() as i32;
     let right_margin = if dual_active {
         y_gap + right_axis_width
     } else {
@@ -1427,8 +1345,9 @@ pub fn curve(
         (plot.right + right_margin + gap, plot.top)
     };
     for (index, entry) in entries.into_iter().enumerate() {
-        let top = legend_top + axis.line() * index as i32;
-        let middle = top + (axis.line() - swatch) / 2;
+        let top = legend_top + legend_font.line() * index as i32;
+        let bottom = top + legend_font.line();
+        let middle = top + (legend_font.line() - swatch) / 2;
         picture.ops.push(Op::Fill(
             rect(legend, middle, legend + swatch, middle + swatch),
             entry.color,
@@ -1441,22 +1360,25 @@ pub fn curve(
                 (left_tag, DPS_ACCENT)
             };
             picture.ops.push(Op::Fill(
-                rect(cursor, top + 1, cursor + tag_width, top + axis.line() - 1),
+                rect(cursor, top + 1, cursor + tag_width, bottom - 1),
                 with_alpha(tag_color, 44),
             ));
             picture.text(
-                rect(cursor, top, cursor + tag_width, top + axis.line()),
+                rect(cursor, top, cursor + tag_width, bottom),
                 tag.into(),
-                &axis_title,
+                &tag_font,
                 tag_color,
                 Align::Center,
             );
             cursor += tag_width + tag_gap;
         }
+        let available = width - pad - cursor;
+        let mut name = legend_font.fitted(&entry.label, available, measure);
+        name.px = name.px.max(legend_font.px.min(px(9.0, scale)));
         picture.text(
-            rect(cursor, top, width - pad, top + axis.line()),
+            rect(cursor, top, width - pad, bottom),
             entry.label,
-            &axis,
+            &name,
             axis_color,
             Align::Left,
         );
@@ -1497,71 +1419,116 @@ fn pixel_line(points: impl Iterator<Item = (i32, i32)>) -> Vec<(i32, i32)> {
     line
 }
 
-fn counters(sample: &Sample, metric: Metric) -> &Totals {
-    match metric {
-        Metric::Hps => &sample.healing,
-        Metric::Dps | Metric::Damage => &sample.damage,
+// Interleave the two palettes on the hue wheel without cycling back to
+// configured colors when a session has more contributors than color slots.
+fn extra_color(index: usize, healing: bool) -> Rgba {
+    let slot = index * 2 + usize::from(healing);
+    let hue = (slot * 137 + 210) % 360;
+    let ramp = ((hue % 60) * 172 / 60) as u8;
+    let (up, down) = (76 + ramp, 248 - ramp);
+    match hue / 60 {
+        0 => Rgba::rgb(248, up, 76),
+        1 => Rgba::rgb(down, 248, 76),
+        2 => Rgba::rgb(76, 248, up),
+        3 => Rgba::rgb(76, down, 248),
+        4 => Rgba::rgb(up, 76, 248),
+        _ => Rgba::rgb(248, 76, down),
     }
 }
 
-/// Each series' label and `(seconds, value)` points.
-type Lines = Vec<(String, CurvePoints)>;
-
-/// The game time the plot starts at, and its series.
-fn series_for(
-    samples: &VecDeque<Sample>,
-    metric: Metric,
-    series: Series,
-    window_seconds: u32,
-    limit: usize,
-) -> (f64, Lines) {
+fn series_for(board: &Board, cfg: &Curve) -> (f64, Vec<CurveEntry>, bool, Metric) {
+    let samples = board.samples();
+    let primary = if cfg.dual_axis {
+        Metric::Dps
+    } else {
+        cfg.metric
+    };
     let (Some(first), Some(last)) = (samples.front(), samples.back()) else {
-        return (0.0, Vec::new());
+        return (0.0, Vec::new(), false, primary);
     };
-    let start = (last.seconds - f64::from(window_seconds)).max(first.seconds);
+    let start = (last.seconds - f64::from(cfg.window_seconds)).max(first.seconds);
     let from = samples.partition_point(|s| s.seconds < start);
-    let keys: Vec<Option<&String>> = match series {
-        Series::Total => vec![None],
-        Series::Operators => {
-            let mut keys: Vec<(&String, f64)> = counters(last, metric)
-                .iter()
-                .filter(|(_, value)| **value > 0.0)
-                .map(|(key, value)| (key, *value))
-                .collect();
-            keys.sort_by(|a, b| b.1.total_cmp(&a.1));
-            keys.into_iter()
-                .take(limit)
-                .map(|(key, _)| Some(key))
-                .collect()
-        }
-    };
-    let lines = keys
-        .into_iter()
-        .map(|key| {
-            let points = match metric {
-                Metric::Damage => samples
-                    .range(from..)
-                    .map(|sample| {
-                        let value = match key {
-                            Some(key) => sample.damage.get(key).copied(),
-                            None => Some(sample.damage.values().sum()),
-                        };
-                        (sample.seconds, value.map(|v| v.max(0.0)))
-                    })
-                    .collect(),
-                Metric::Dps | Metric::Hps => capture::rates(
-                    samples,
-                    from,
-                    key.map(String::as_str),
-                    metric == Metric::Hps,
-                )
+    let mut entries = Vec::new();
+    let mut add = |key: Option<&str>, metric: Metric, label: &str, color| {
+        let points = match metric {
+            Metric::Damage => samples
+                .range(from..)
+                .map(|sample| {
+                    let value = match key {
+                        Some(key) => sample.damage.get(key).copied(),
+                        None => Some(sample.damage.values().sum()),
+                    };
+                    (sample.seconds, value.map(|v| v.max(0.0)))
+                })
                 .collect(),
-            };
-            let label = key.map_or(text::total(), |key| text::operator(key));
-            (label.to_owned(), points)
-        })
-        .collect();
-    (start, lines)
+            Metric::Dps | Metric::Hps => {
+                capture::rates(samples, from, key, metric == Metric::Hps).collect()
+            }
+        };
+        entries.push(CurveEntry {
+            label: label.to_owned(),
+            color,
+            right_axis: cfg.dual_axis && metric == Metric::Hps,
+            points,
+        });
+    };
+    if cfg.series == Series::Total {
+        if cfg.dual_axis {
+            add(None, Metric::Dps, "DPS", DPS_ACCENT);
+            add(None, Metric::Hps, "HPS", HPS_ACCENT);
+        } else {
+            add(
+                None,
+                primary,
+                text::total(),
+                Rgba::or(&cfg.palette[0], TEXT),
+            );
+        }
+    } else {
+        // Every operator has a damage row, including pure healers. Iterate
+        // that ID-ordered roster, not the ranked meter or the session palette.
+        for (key, &damage) in &last.damage {
+            let healing = capture::total(&last.healing, key);
+            for (axis, value) in [damage, healing].into_iter().enumerate() {
+                let heal = axis == 1;
+                if value <= 0.0 || (!cfg.dual_axis && heal != (primary == Metric::Hps)) {
+                    continue;
+                }
+                let index = board.chart_colors[axis][key];
+                let color = if cfg.dual_axis && heal {
+                    [HPS_ACCENT, HPS_SECOND].get(index).copied()
+                } else {
+                    cfg.palette.get(index).map(|value| Rgba::or(value, TEXT))
+                };
+                let metric = if heal { Metric::Hps } else { primary };
+                add(
+                    Some(key),
+                    metric,
+                    text::operator(key),
+                    color.unwrap_or_else(|| extra_color(index, heal)),
+                );
+            }
+        }
+    }
+    if cfg.dual_axis {
+        let active = |right| {
+            entries.iter().any(|entry| {
+                entry.right_axis == right && entry.points.iter().any(|(_, value)| value.is_some())
+            })
+        };
+        let (left, right) = (active(false), active(true));
+        if left && right {
+            return (start, entries, true, primary);
+        }
+        entries.retain(|entry| entry.right_axis == right);
+        if right {
+            for entry in &mut entries {
+                entry.right_axis = false;
+            }
+            return (start, entries, false, Metric::Hps);
+        }
+    }
+    (start, entries, false, primary)
 }
 
 /// The widest a smoothing bucket spans on the plot, in pixels at scale 1.
@@ -1706,7 +1673,7 @@ pub fn decorate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::{capture::Sample, config::Config};
 
     /// Every character as wide as half the font size.
     struct Fixed;
@@ -2121,15 +2088,15 @@ mod tests {
     }
 
     #[test]
-    fn the_curve_spans_its_window_and_draws_the_top_operators() {
+    fn the_curve_spans_its_window_and_draws_every_contributor() {
         let board = Board::sample();
         let mut curve = Config::default().widgets.curve;
         curve.window_seconds = 30;
         curve.palette.truncate(3);
         let picture = super::curve(&board, &curve, 1.0, None, &mut Fixed);
         let drawn = lines(&picture);
-        // Three series, newest point at the right edge of the 360-pixel plot.
-        assert_eq!(drawn.len(), 3);
+        // Four contributors even with just three configured colors.
+        assert_eq!(drawn.len(), 4);
         let grid_rect = picture
             .ops
             .iter()
@@ -2147,7 +2114,120 @@ mod tests {
         assert!(labels.contains(&text::seconds(curve.window_seconds).as_str()));
         let rows = board.rows();
         assert!(labels.contains(&text::operator(&rows[0].key)));
-        assert!(!labels.contains(&text::operator(&rows[3].key)));
+        assert!(labels.contains(&text::operator(&rows[3].key)));
+        assert!(!labels.contains(&text::operator(&rows[4].key)));
+    }
+
+    #[test]
+    fn both_axes_keep_session_colors_in_id_order_across_rank_and_roster_changes() {
+        use crate::{capture::fixture::event, protocol::Phase};
+        let mut board = Board::new(None);
+        let mut cfg = Config::default().widgets.curve;
+        cfg.dual_axis = true;
+        let sample = |seconds: f64, flipped: bool, count: usize| {
+            let totals = |size| {
+                (0..size)
+                    .map(|i| {
+                        let amount = if flipped { 50 + i } else { 20 - i };
+                        (format!("char_{i:02}"), amount as f64 * seconds)
+                    })
+                    .collect()
+            };
+            Sample {
+                seconds,
+                damage: totals(count),
+                healing: totals(4),
+                ..Default::default()
+            }
+        };
+        board.push(sample(0.0, false, 10));
+        board.push(sample(1.0, false, 10));
+        board.push(sample(2.0, false, 10));
+        let slots = |board: &Board| {
+            let chart = curve(board, &cfg, 1.0, None, &mut Fixed);
+            let colors: Vec<_> = chart
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Line { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect();
+            let legend: Vec<_> = chart
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Text {
+                        text, font, rect, ..
+                    } if text.starts_with("char_") => {
+                        assert!(font.px < cfg.axis.size as i32);
+                        assert!(rect.bottom <= chart.height);
+                        Some((text.clone(), rect.top))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(colors.len(), legend.len());
+            let swatches: Vec<_> = chart
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::Fill(rect, color) if rect.right - rect.left == rect.bottom - rect.top => {
+                        Some(*color)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(swatches, colors);
+            for (i, color) in colors.iter().enumerate() {
+                assert!(!colors[..i].contains(color));
+            }
+            legend.into_iter().zip(colors).collect::<Vec<_>>()
+        };
+        let initial = slots(&board);
+        assert_eq!(initial.len(), 14);
+        board.push(sample(3.0, true, 10));
+        assert_eq!(slots(&board), initial);
+        board.push(sample(4.0, true, 11));
+        board.push(sample(5.0, true, 11));
+        board.push(sample(6.0, true, 11));
+        let extended = slots(&board);
+        assert_eq!(&extended[..14], &initial);
+        assert_eq!(extended[14].0.0, text::operator("char_10"));
+        let now = std::time::Instant::now();
+        board.follow(event(1, 2, Phase::Capturing), now);
+        board.push(Sample {
+            seconds: 1.0,
+            damage: [("char_10".into(), 1.0)].into(),
+            ..Default::default()
+        });
+        let (_, entries, _, _) = series_for(&board, &cfg);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].color, extended[14].1);
+
+        // A smaller ID joins ahead of a returning operator and does not
+        // displace either of its two colors, even after a whole wave away.
+        board.follow(event(2, 3, Phase::Capturing), now);
+        for seconds in [0.0, 1.0] {
+            board.push(Sample {
+                seconds,
+                damage: [
+                    ("char_01".into(), 100.0 * seconds),
+                    ("char_000".into(), seconds),
+                ]
+                .into(),
+                healing: [("char_01".into(), seconds)].into(),
+                ..Default::default()
+            });
+        }
+        let (_, entries, _, _) = series_for(&board, &cfg);
+        assert_eq!(
+            entries.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(),
+            ["char_000", "char_01", "char_01"]
+        );
+        assert_eq!(entries[1].color, initial[2].1);
+        assert_eq!(entries[2].color, initial[3].1);
+        assert!(!extended.iter().any(|(_, color)| *color == entries[0].color));
     }
 
     #[test]

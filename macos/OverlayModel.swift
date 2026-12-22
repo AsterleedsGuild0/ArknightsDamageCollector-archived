@@ -10,14 +10,18 @@ struct OverlayPoint {
 struct OverlaySeries {
     let id: String
     let name: String
+    let slot: Int
     // A missing rate is a gap, not zero and not a line connecting across paused collection.
-    let points: [(Double, Double?)]
+    var points: [(Double, Double?)]
 }
 
 final class OverlayHistory {
     private(set) var latest = LivePresentation()
     private(set) var points: [OverlayPoint] = []
     private var endedAt: Double?
+    // Palette indices outlive the rolling samples and the current wave.
+    private var damageColors: [String: Int] = [:]
+    private var healingColors: [String: Int] = [:]
 
     func observe(_ value: LivePresentation, now: Double) {
         let observed = value
@@ -50,6 +54,14 @@ final class OverlayHistory {
             if keepHps && value.recentHps == nil { value.recentHps = latest.recentHps }
         }
         if value.phase == "live" || value.groupState == "ended", let seconds = value.gameSeconds {
+            let newcomers = value.rows.filter {
+                ($0.total > 0 && damageColors[$0.id] == nil) ||
+                (($0.healing ?? 0) > 0 && healingColors[$0.id] == nil)
+            }
+            for row in newcomers.sorted(by: { $0.id < $1.id }) {
+                if row.total > 0 && damageColors[row.id] == nil { damageColors[row.id] = damageColors.count }
+                if (row.healing ?? 0) > 0 && healingColors[row.id] == nil { healingColors[row.id] = healingColors.count }
+            }
             // A same-time end may keep measured rates already on the chart.
             // Never copy a retained meter rate into a later endpoint.
             let old = points.last?.seconds == seconds ? points.removeLast() : nil
@@ -82,7 +94,7 @@ final class OverlayHistory {
         return keepSeconds == 0 || endedAt.map { now - $0 < keepSeconds } != false
     }
 
-    func series(metric: String, total: Bool, window: Double, limit: Int = 8) -> (Double, [OverlaySeries]) {
+    func series(metric: String, total: Bool, window: Double) -> (Double, [OverlaySeries]) {
         let end = points.last?.seconds ?? 0
         let start = max(points.first?.seconds ?? 0, end - window)
         let selected = points.filter { $0.seconds >= start }
@@ -96,22 +108,29 @@ final class OverlayHistory {
                 default: return (point.seconds, point.recentDps)
                 }
             }
-            return (start, [OverlaySeries(id: "total", name: "total", points: samples)])
+            return (start, [OverlaySeries(id: "total", name: "total", slot: 0, points: samples)])
         }
-        let ranked = latest.rows.filter { (metric == "hps" ? $0.healing ?? 0 : $0.total) > 0 }.sorted {
-            let a = metric == "hps" ? $0.healing ?? 0 : $0.total
-            let b = metric == "hps" ? $1.healing ?? 0 : $1.total
-            return a == b ? $0.id < $1.id : a > b
+        let healing = metric == "hps"
+        let colors = healing ? healingColors : damageColors
+        let contributors = latest.rows.filter { (healing ? $0.healing ?? 0 : $0.total) > 0 }
+        var series: [OverlaySeries] = []
+        var indices: [String: Int] = [:]
+        for row in contributors.sorted(by: { $0.id < $1.id }) {
+            guard let slot = colors[row.id] else { continue }
+            indices[row.id] = series.count
+            series.append(OverlaySeries(id: row.id, name: row.name, slot: slot,
+                                        points: selected.map { ($0.seconds, nil) }))
         }
-        let series = ranked.prefix(limit).map { current in
-            OverlaySeries(id: current.id, name: current.name, points: selected.map { point in
-                let row = point.rows.first { $0.id == current.id }
+        // Visit each row once per sample, leaving gaps for absent operators.
+        for (index, point) in selected.enumerated() {
+            for row in point.rows {
+                guard let line = indices[row.id] else { continue }
                 switch metric {
-                case "hps": return (point.seconds, row?.recentHps)
-                case "damage": return (point.seconds, row?.total)
-                default: return (point.seconds, row?.recentDps)
+                case "hps": series[line].points[index].1 = row.recentHps
+                case "damage": series[line].points[index].1 = row.total
+                default: series[line].points[index].1 = row.recentDps
                 }
-            })
+            }
         }
         return (start, series)
     }

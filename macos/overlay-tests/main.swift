@@ -113,8 +113,9 @@ do {
     snapshot.gameSeconds = 2; history.observe(snapshot, now: 2)
     let (_, healing) = history.series(metric: "hps", total: false, window: 60)
     try expect(healing.count == 1 && healing[0].id == "char_medic", "Healing curves omit operators who have never healed")
-    let (start, damage) = history.series(metric: "damage", total: false, window: 60, limit: 1)
-    try expect(start == 1 && damage.count == 1 && damage[0].id == "char_guard", "Curves start at the first observation and select top counters")
+    let (start, damage) = history.series(metric: "damage", total: false, window: 60)
+    try expect(start == 1 && damage.map(\.id) == ["char_guard", "char_medic"],
+               "Curves start at the first observation and include all contributors")
     let (_, total) = history.series(metric: "hps", total: true, window: 60)
     try expect(total[0].points.last?.1 == 15, "Total HPS follows the measured team rate")
     snapshot.gameSeconds = 3; snapshot.rows[0] = row("char_guard", damage: 250, healing: 0, rate: nil)
@@ -385,6 +386,60 @@ do {
     let hasDashedHps = dualCurvePic.operations.contains { if case let .line(_, _, _, dashed) = $0 { return dashed }; return false }
     try expect(dualCurveText.contains("DPS") && dualCurveText.contains("HPS") && dualCurveText.contains("左") && dualCurveText.contains("右") && hasDashedHps,
                "Dual-axis operator curve draws independent DPS/HPS axes, left/right tags, and dashed HPS lines")
+
+    let roster = OverlayHistory()
+    var wave = LivePresentation(phase: "live", gameSeconds: 1, round: 1)
+    wave.rows = (0..<10).map { row("char_\($0)", damage: Double(20 - $0), healing: $0 < 4 ? 10 : 0, rate: 10) }
+    roster.observe(wave, now: 1)
+    func legend(_ board: OverlayHistory) -> [(String, NSColor, CGFloat)] {
+        let chart = overlayCurve(board, widget: OverlayWidget(id: "curve", values: dualCurveValues), chinese: false)
+        var colors: [NSColor] = []
+        var items: [(String, NSColor, CGFloat)] = []
+        for op in chart.operations {
+            switch op {
+            case let .line(points, color, _, _) where points.count > 1 && points.last!.x - points.first!.x > 20:
+                colors.append(color)
+            case let .text(label, _, style, _) where label.hasPrefix("char_"):
+                if let color = colors.last { items.append((label, color, style.font.pointSize)) }
+            default: break
+            }
+        }
+        return items
+    }
+    wave.gameSeconds = 2
+    roster.observe(wave, now: 2)
+    let initial = legend(roster)
+    try expect(initial.count == 14 && Set(initial.map { $0.1 }).count == 14 &&
+               initial.allSatisfy { $0.2 < 11 }, "A long legend shrinks and extends both palettes without dropping lines")
+    wave.rows = wave.rows.reversed().enumerated().map { index, item in
+        row(item.id, damage: Double(50 - index), healing: item.healing == 0 ? 0 : Double(50 - index), rate: 15)
+    }
+    wave.rows.append(row("char_new", damage: 1, healing: 0, rate: 1))
+    wave.gameSeconds = 3
+    roster.observe(wave, now: 3)
+    wave.gameSeconds = 4
+    roster.observe(wave, now: 4)
+    let reordered = legend(roster)
+    try expect(reordered.count == 15 && reordered.last?.0 == "char_new" &&
+               zip(initial, reordered).allSatisfy { $0.0.0 == $0.1.0 && $0.0.1 == $0.1.1 },
+               "Changing rank does not change the colors of the ID-ordered legend")
+    wave.round = 2
+    wave.rows = [row("char_new", damage: 1, healing: 0, rate: 1)]
+    roster.observe(wave, now: 5)
+    try expect(roster.series(metric: "damage", total: false, window: 60).1.map(\.id) == ["char_new"],
+               "A new round hides absent contributors")
+    wave.gameSeconds = 5
+    roster.observe(wave, now: 6)
+    try expect(legend(roster).first?.1 == reordered.last?.1, "A solo operator keeps its expanded palette color")
+    wave.round = 3
+    wave.rows = [row("char_1", damage: 30, healing: 10, rate: 4), row("char_00", damage: 1, healing: 0, rate: 1)]
+    roster.observe(wave, now: 7)
+    wave.gameSeconds = 6
+    roster.observe(wave, now: 8)
+    let returned = legend(roster)
+    try expect(returned.map { $0.0 } == ["char_00", "char_1", "char_1"] &&
+               returned[1].1 == initial[2].1 && returned[2].1 == initial[3].1,
+               "An earlier ID sorts first without taking a returning operator's damage or healing color")
 
     let onlyHealing = OverlayHistory()
     var fixture = dualSnap

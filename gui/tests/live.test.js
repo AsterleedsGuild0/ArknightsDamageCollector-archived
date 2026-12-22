@@ -2,7 +2,7 @@ import { expect, mock, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick, ref } from 'vue';
 import { linePath, smoothingBucket } from '../src/linePath';
-import { sessionAction, useLiveSorting, useRetention } from '../src/liveControls';
+import { operatorLines, sessionAction, useLiveSorting, useRetention } from '../src/liveControls';
 import {
   dockModes,
   fillOverlay,
@@ -1395,8 +1395,87 @@ async function liveReplay() {
   return { live, tick };
 }
 
+test('all operator lines keep their colors and order across rank changes, gaps and history', async () => {
+  const { live, tick } = await liveReplay();
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    id: `char_${i}`,
+    name: `Unit ${i}`,
+    total: 20 - i,
+    healing: i < 4 ? 12 - i : 0,
+    recentDps: 2,
+    recentHps: i < 4 ? 1 : 0,
+  }));
+  tick(1, 1, 155, 20, { rows });
+  const lines = (metric = 'all', source = live) =>
+    operatorLines(source.trendColors, source.snapshot.rows, metric, true);
+  const initial = lines();
+  expect(initial.map((line) => line.id)).toEqual(
+    rows.flatMap((row) => (row.healing ? [row.id, row.id] : [row.id])),
+  );
+  expect(new Set(initial.map((line) => line.color)).size).toBe(14);
+  expect(lines('damage')).toEqual(initial.filter((line) => line.rate === 'dps'));
+  expect(lines('healing')).toEqual(initial.filter((line) => line.rate === 'hps'));
+  const reversed = rows.toReversed().map((row, i) => ({
+    ...row,
+    total: 50 - i,
+    healing: row.healing ? 30 - i : 0,
+  }));
+  tick(1, 2, 455, 300, { rows: reversed });
+  expect(lines()).toEqual(initial);
+  tick(1, 304, 460, 5, {
+    rows: [{ ...rows[0], id: 'char_new', total: 5, healing: 0 }, ...reversed],
+  });
+  expect(lines().slice(0, -1)).toEqual(initial);
+  expect(lines().at(-1).id).toBe('char_new');
+  const final = lines();
+  tick(2, 1, 50, 1, { rows: [reversed[0]] });
+  expect(lines().map((line) => line.id)).toEqual(['char_9']);
+  expect(lines()[0].color).toBe(initial.at(-1).color);
+  expect(lines('all', live.history[0])).toEqual(final);
+
+  const newcomer = { ...rows[0], id: 'char_00', healing: 0 };
+  tick(3, 1, 39, 2, { rows: [rows[1], newcomer] });
+  expect(lines().map((line) => line.id)).toEqual(['char_00', 'char_1', 'char_1']);
+  expect(lines().slice(1)).toEqual(initial.slice(2, 4));
+  expect(final.map((line) => line.color)).not.toContain(lines()[0].color);
+  tick(1, 1, 20, 1, { sessionId: 9, rows: [newcomer] });
+  expect(lines()[0].color).toBe(initial[0].color);
+  expect(
+    lines(
+      'all',
+      live.history.find((item) => item.round === 3),
+    ).slice(1),
+  ).toEqual(initial.slice(2, 4));
+});
+
+test('an archived first wave shares its colors with the first displayed wave', async () => {
+  const { live, tick } = await liveReplay();
+  const row = (id) => ({ id, name: id, total: 10, healing: 0, recentDps: 1, recentHps: 0 });
+  tick(1, 10, 20, null, {
+    archiveOnly: true,
+    groupState: 'ended',
+    phase: 'ended',
+    rows: [row('C'), row('B')],
+  });
+  tick(2, 1, 20, 2, { rows: [row('C'), row('A')] });
+  const lines = (record) =>
+    operatorLines(record.trendColors, record.snapshot.rows, 'damage', false);
+  const [b, c] = lines(live.history[0]);
+  const [a, current] = lines(live);
+  expect([a.id, b.id, c.id, current.id]).toEqual(['A', 'B', 'C', 'C']);
+  expect(current.color).toBe(c.color);
+  expect(new Set([a.color, b.color, c.color]).size).toBe(3);
+});
+
 test('a queued spike updates history without reviving rates after an interruption', async () => {
-  for (const phase of [null, 'waitingBattle', 'uncertain', 'spectating', 'battlePaused', 'syncing']) {
+  for (const phase of [
+    null,
+    'waitingBattle',
+    'uncertain',
+    'spectating',
+    'battlePaused',
+    'syncing',
+  ]) {
     const { live, tick } = await liveReplay();
     tick(1, 0, 0, null);
     tick(1, 1, 100, 100);
