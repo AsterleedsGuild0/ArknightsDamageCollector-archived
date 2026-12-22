@@ -24,24 +24,12 @@ export function sessionAction(
 
 type MetricTab = 'damage' | 'healing' | 'all';
 
-const operatorColors = {
-  light: {
-    dps: ['#3949ab', '#e65100', '#7b1fa2', '#0277bd', '#d81b60'],
-    hps: ['#1b7f4b', '#00897b'],
-  },
-  dark: {
-    dps: ['#8c9eff', '#ffb74d', '#ce93d8', '#4fc3f7', '#f06292'],
-    hps: ['#4ade80', '#2dd4bf'],
-  },
-};
-
 export function operatorLines(
   slots: TrendColors,
   rows: LiveRow[],
   metric: MetricTab,
-  dark: boolean,
+  curve: OverlayConfig['widgets']['curve'],
 ) {
-  const colors = dark ? operatorColors.dark : operatorColors.light;
   const lines = [];
   for (const row of rows) {
     for (const rate of ['dps', 'hps'] as const) {
@@ -50,8 +38,9 @@ export function operatorLines(
       const index = slots[rate].get(row.id);
       if (index === undefined) continue;
       const slot = index * 2 + Number(rate === 'hps');
-      const color =
-        colors[rate][index] ?? `hsl(${(slot * 137 + 210) % 360} 72% ${dark ? 66 : 38}%)`;
+      // Same interleaved hue wheel as the native overlays (RGB channels 76..248).
+      const palette = rate === 'dps' ? curve.palette : curve.hps.palette;
+      const color = palette[index] ?? `hsl(${(slot * 137 + 210) % 360} 92.47% 63.53%)`;
       lines.push({ id: row.id, name: row.name, rate, color });
     }
   }

@@ -12,15 +12,16 @@ import {
   mdiRestore,
   mdiSwordCross,
 } from '@mdi/js';
-import { computed, ref, watch } from 'vue';
+import { computed, ref, useTemplateRef, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { useTheme } from 'vuetify';
 import { copyText, type LiveRow } from '../api';
 import { errorText } from '../i18n';
 import { linePath, smoothingBucket, type LinePoint } from '../linePath';
-import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
-
 import { operatorLines, useLiveSorting, type DamageTypeKey, type SortKey } from '../liveControls';
+import { overlayDefaults, type CurveStyle } from '../overlayConfig';
+import { TREND_SECONDS, useLiveStore, type LiveTrendPoint } from '../stores/live';
+import { useSettingsStore } from '../stores/settings';
 
 type TrendMode = 'team' | 'operators';
 
@@ -31,17 +32,25 @@ interface SparklineGeometry {
   peak: number | null;
 }
 
+type Rate = 'dps' | 'hps';
+
 interface TrendSeries {
   id: string;
   label: string;
   color: string;
-  axis: 'left' | 'right';
-  dashed?: boolean;
-  areaFill?: boolean;
+  style: CurveStyle;
   strokes: string[];
   areas: string[];
-  points: { index: number; x: number; y: number; value: number }[];
+  samples: ({ y: number; value: number } | undefined)[];
   peak: number | null;
+}
+
+interface TrendAxis {
+  rate: Rate;
+  side: 'left' | 'right';
+  ceiling: number;
+  x: number;
+  series: TrendSeries[];
 }
 
 const { t, locale } = useI18n();
@@ -49,6 +58,10 @@ const trendLabel = computed(() => t('live.trendChart', { seconds: TREND_SECONDS 
 const theme = useTheme();
 const isDark = computed(() => theme.global.current.value.dark);
 const live = useLiveStore();
+const settings = useSettingsStore();
+const curve = computed(
+  () => settings.saved?.overlay.widgets.curve ?? overlayDefaults.widgets.curve,
+);
 defineProps<{ active: boolean }>();
 
 const { metric, columns, sortKey, sortDesc, toggleSort, focusDamageType } = useLiveSorting();
@@ -433,9 +446,18 @@ const hasTeamTrend = computed(
   () => dpsSparkline.value.strokes.length > 0 || hpsSparkline.value.strokes.length > 0,
 );
 
-const CHART_WIDTH = 820;
+const chartPlot = useTemplateRef<HTMLDivElement>('chartPlot');
+const chartWidth = ref(820);
+watch(chartPlot, (element, _, onCleanup) => {
+  if (!element) return;
+  const observer = new ResizeObserver(([entry]) => {
+    if (entry && entry.contentRect.width > 0) chartWidth.value = entry.contentRect.width;
+  });
+  observer.observe(element);
+  onCleanup(() => observer.disconnect());
+});
+
 const CHART_HEIGHT = 172;
-const PLOT_LEFT = 62;
 const PLOT_TOP = 22;
 const PLOT_BOTTOM = 146;
 const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
@@ -445,7 +467,7 @@ const operatorDefs = computed(() =>
     selectedRecord.value?.trendColors ?? live.trendColors,
     viewSnapshot.value.rows,
     metric.value,
-    isDark.value,
+    curve.value,
   ),
 );
 
@@ -456,179 +478,116 @@ function buildTrendChart(mode: TrendMode) {
   const end = points[points.length - 1].seconds;
   const span = Math.max(1, end - start);
 
-  const dpsColor = isDark.value ? '#8c9eff' : '#3d5afe';
-  const hpsColor = isDark.value ? '#4ade80' : '#1b7f4b';
-
-  type RawSeries = {
+  const styles = { dps: curve.value, hps: curve.value.hps };
+  type Definition = {
     id: string;
     label: string;
+    rate: Rate;
     color: string;
-    axis: 'left' | 'right';
-    dashed?: boolean;
-    areaFill?: boolean;
     pick: (point: LiveTrendPoint) => number | null;
   };
-  let defs: RawSeries[];
-  let leftAxisTitle = 'DPS';
-  let leftAxisColor = dpsColor;
-  let rightAxisTitle: string | null = null;
-  const rightAxisColor = hpsColor;
-
-  if (mode === 'team') {
-    const hasHps = points.some((p) => p.recentHps !== null && Number.isFinite(p.recentHps));
-    defs = [
-      {
-        id: 'team-dps',
-        label: t('live.recent'),
-        color: dpsColor,
-        axis: 'left',
-        areaFill: true,
-        pick: (p) => p.recentDps,
-      },
-    ];
-    if (hasHps) {
-      defs.push({
-        id: 'team-hps',
-        label: t('live.recentHps'),
-        color: hpsColor,
-        axis: 'right',
-        areaFill: true,
-        pick: (p) => p.recentHps,
-      });
-      rightAxisTitle = 'HPS';
-    }
-  } else {
-    const lines = operatorDefs.value;
-    const hasRate = (rate: 'dps' | 'hps') =>
-      lines.some(
-        (line) =>
-          line.rate === rate && points.some((p) => Number.isFinite(p.operators[line.id]?.[rate])),
-      );
-    const hasDamage = hasRate('dps');
-    const hasHealing = hasRate('hps');
-    if (hasDamage && hasHealing) {
-      rightAxisTitle = 'HPS';
-    } else if (hasHealing) {
-      leftAxisTitle = 'HPS';
-      leftAxisColor = hpsColor;
-    }
-    // Keep late contributors on every active axis, even before their first
-    // rate. Their legend shows a dash, without inventing a point or peak.
-    defs = lines
-      .filter(({ rate }) => (rate === 'hps' ? hasHealing : hasDamage))
-      .map(({ id, name, rate, color }) => {
-        const right = hasDamage && rate === 'hps';
-        return {
+  const rates = ['dps', 'hps'] as const;
+  const defs: Definition[] =
+    mode === 'team'
+      ? rates.map((rate): Definition => ({
+          id: `team-${rate}`,
+          label: t(rate === 'dps' ? 'live.recent' : 'live.recentHps'),
+          rate,
+          color: styles[rate].palette[0],
+          pick: (p) => (rate === 'dps' ? p.recentDps : p.recentHps),
+        }))
+      : operatorDefs.value.map(({ id, name, rate, color }): Definition => ({
           id: `${rate}-${id}`,
-          label: right ? `${name} (HPS)` : name,
+          label: name,
+          rate,
           color,
-          axis: right ? 'right' : 'left',
-          dashed: right,
           pick: (p) => p.operators[id]?.[rate] ?? null,
-        };
-      });
-  }
+        }));
 
-  let leftMax = 0;
-  let rightMax = 0;
-  let hasRightPoints = false;
+  // Scale each metric in its own units, regardless of its physical side. A
+  // measured zero counts as data; only an entirely missing metric loses its axis.
+  const maxima = { dps: -Infinity, hps: -Infinity };
   for (const def of defs) {
     for (const point of points) {
       const value = def.pick(point);
-      if (value !== null && Number.isFinite(value)) {
-        if (def.axis === 'right') {
-          hasRightPoints = true;
-          if (value > rightMax) rightMax = value;
-        } else if (value > leftMax) {
-          leftMax = value;
-        }
+      if (value !== null && Number.isFinite(value) && value > maxima[def.rate]) {
+        maxima[def.rate] = value;
       }
     }
   }
-
-  const dualAxis = rightAxisTitle !== null && hasRightPoints;
-  const plotRight = dualAxis ? 758 : 808;
-  const plotWidth = plotRight - PLOT_LEFT;
-  const leftCeiling = niceCeiling(leftMax);
-  const rightCeiling = dualAxis ? niceCeiling(rightMax) : null;
-
-  const series: TrendSeries[] = defs
-    .map((def) => {
-      const ceiling = def.axis === 'right' && rightCeiling !== null ? rightCeiling : leftCeiling;
-      const segments: LinePoint[][] = [];
-      const plotted: { index: number; x: number; y: number; value: number }[] = [];
-      let current: LinePoint[] = [];
-      let peak = 0;
-      points.forEach((point, index) => {
-        const val = def.pick(point);
-        if (val !== null && Number.isFinite(val)) {
-          if (val > peak) peak = val;
-          const x = PLOT_LEFT + ((point.seconds - start) / span) * plotWidth;
-          const y = PLOT_BOTTOM - (Math.max(0, val) / ceiling) * PLOT_HEIGHT;
-          const rx = Number(x.toFixed(1));
-          const ry = Number(y.toFixed(1));
-          current.push({ seconds: point.seconds, x: rx, y: ry });
-          plotted.push({ index, x: rx, y: ry, value: val });
-        } else if (current.length > 0) {
-          segments.push(current);
-          current = [];
-        }
-      });
-      if (current.length > 0) segments.push(current);
-      const strokes: string[] = [];
-      const areas: string[] = [];
-      for (const seg of segments) {
-        if (seg.length >= 2) {
-          // Hovered points mark samples, so the line runs through every one.
-          const d = linePath(seg);
-          strokes.push(d);
-          if (def.areaFill) {
-            areas.push(
-              `${d} L${seg[seg.length - 1].x} ${PLOT_BOTTOM} L${seg[0].x} ${PLOT_BOTTOM} Z`,
-            );
-          }
+  const axes: TrendAxis[] = [];
+  let plotLeft = 12;
+  let plotRight = chartWidth.value - 12;
+  for (const rate of rates) {
+    if (maxima[rate] === -Infinity) continue;
+    const left = (rate === 'dps') !== curve.value.swapAxes;
+    const ceiling = niceCeiling(maxima[rate]);
+    const gutter = Math.max(44, 12 + formatAxisRate(ceiling).length * 6.5);
+    const x = left ? gutter : chartWidth.value - gutter;
+    if (left) plotLeft = x;
+    else plotRight = x;
+    axes.push({ rate, side: left ? 'left' : 'right', ceiling, x, series: [] });
+  }
+  if (!axes.length) return null;
+  const plotWidth = plotRight - plotLeft;
+  const xs = points.map((p) =>
+    Number((plotLeft + ((p.seconds - start) / span) * plotWidth).toFixed(1)),
+  );
+  for (const def of defs) {
+    const axis = axes.find((item) => item.rate === def.rate);
+    if (!axis) continue;
+    const style = styles[def.rate];
+    const series: TrendSeries = {
+      id: def.id,
+      label: def.label,
+      color: def.color,
+      style,
+      strokes: [],
+      areas: [],
+      samples: [],
+      peak: null,
+    };
+    const segment: LinePoint[] = [];
+    const finishSegment = () => {
+      if (segment.length >= 2) {
+        // Hovered points mark samples, so even a smooth line passes through every one.
+        const d = linePath(segment, 0, style.smooth);
+        series.strokes.push(d);
+        if (mode === 'team') {
+          series.areas.push(
+            `${d} L${segment[segment.length - 1].x} ${PLOT_BOTTOM} L${segment[0].x} ${PLOT_BOTTOM} Z`,
+          );
         }
       }
-      return {
-        id: def.id,
-        label: def.label,
-        color: def.color,
-        axis: def.axis,
-        dashed: def.dashed,
-        areaFill: def.areaFill,
-        strokes,
-        areas,
-        points: plotted,
-        peak: plotted.length ? peak : null,
-      };
-    })
-    .filter((item) => mode === 'operators' || item.points.length > 0);
+      segment.length = 0;
+    };
+    points.forEach((point, index) => {
+      const value = def.pick(point);
+      if (value === null || !Number.isFinite(value)) {
+        if (segment.length) finishSegment();
+        return;
+      }
+      const y = Number(
+        (PLOT_BOTTOM - (Math.max(0, value) / axis.ceiling) * PLOT_HEIGHT).toFixed(1),
+      );
+      series.samples[index] = { y, value };
+      series.peak = Math.max(series.peak ?? 0, value);
+      segment.push({ seconds: point.seconds, x: xs[index], y });
+    });
+    finishSegment();
+    // A late contributor can have a total but no rate yet. Keep its legend
+    // entry on the active metric without inventing a sample or a peak.
+    axis.series.push(series);
+  }
 
-  if (series.length === 0) return null;
-
-  return {
-    start,
-    end,
-    midSeconds: (start + end) / 2,
-    dualAxis,
-    plotRight,
-    plotWidth,
-    leftCeiling,
-    rightCeiling,
-    leftAxisTitle,
-    leftAxisColor,
-    rightAxisTitle,
-    rightAxisColor,
-    series,
-    xs: points.map((p) =>
-      Number((PLOT_LEFT + ((p.seconds - start) / span) * plotWidth).toFixed(1)),
-    ),
-  };
+  return { start, end, midSeconds: (start + end) / 2, axes, plotLeft, plotRight, plotWidth, xs };
 }
 
 const operatorChart = computed(() => buildTrendChart('operators'));
 const hasTrend = computed(
-  () => hasTeamTrend.value || operatorChart.value?.series.some((s) => s.strokes.length > 0),
+  () =>
+    hasTeamTrend.value ||
+    operatorChart.value?.axes.some((axis) => axis.series.some((s) => s.strokes.length > 0)),
 );
 const trendChart = computed(() =>
   trendMode.value === 'team' ? buildTrendChart('team') : operatorChart.value,
@@ -645,7 +604,7 @@ function onChartMove(event: MouseEvent) {
   const svg = event.currentTarget as SVGSVGElement;
   const rect = svg.getBoundingClientRect();
   if (rect.width <= 0) return;
-  const svgX = ((event.clientX - rect.left) / rect.width) * CHART_WIDTH;
+  const svgX = ((event.clientX - rect.left) / rect.width) * chartWidth.value;
   let nearest = 0;
   let bestDist = Infinity;
   for (let i = 0; i < chart.xs.length; i++) {
@@ -664,21 +623,10 @@ const hoveredReadout = computed(() => {
   if (!chart || idx === null || !viewTrend.value[idx]) return null;
   const point = viewTrend.value[idx];
   return {
+    index: idx,
     x: chart.xs[idx],
     secondsLabel: t('live.secondsValue', {
       seconds: oneDecimalFormat.value.format(point.seconds),
-    }),
-    entries: chart.series.map((s) => {
-      const hit = s.points.find((pt) => pt.index === idx);
-      return {
-        id: s.id,
-        label: s.label,
-        color: s.color,
-        axis: s.axis,
-        dashed: s.dashed,
-        value: hit ? hit.value : null,
-        y: hit?.y,
-      };
     }),
   };
 });
@@ -1284,241 +1232,171 @@ async function copyBattleSummary() {
 
     <!-- Collapsible interactive trend chart -->
     <v-expand-transition>
-      <section v-if="showTrend" class="surface-card mb-3 pa-4">
-        <div class="d-flex align-center justify-space-between flex-wrap ga-2 mb-3">
-          <div class="d-flex align-center flex-wrap ga-2">
-            <v-btn-toggle
-              v-model="trendMode"
-              mandatory
-              density="compact"
-              variant="tonal"
-              color="primary"
-            >
-              <v-btn value="team" size="x-small">{{ t('live.trendTeam') }}</v-btn>
-              <v-btn value="operators" size="x-small">{{ t('live.trendOperators') }}</v-btn>
-            </v-btn-toggle>
-            <span v-if="hoveredReadout" class="hover-time-pill tabular">
-              {{ hoveredReadout.secondsLabel }}
-            </span>
-          </div>
-          <div
-            v-if="trendChart"
-            class="text-caption tabular"
-            :class="
-              trendMode === 'operators' ? 'trend-legend' : 'd-flex align-center flex-wrap ga-3'
-            "
+      <section v-if="showTrend" class="trend-card surface-card mb-3 pa-4">
+        <div class="d-flex align-center flex-wrap ga-2 mb-3">
+          <v-btn-toggle
+            v-model="trendMode"
+            mandatory
+            density="compact"
+            variant="tonal"
+            color="primary"
           >
-            <template v-if="hoveredReadout">
-              <span v-for="entry in hoveredReadout.entries" :key="entry.id" class="legend-item">
-                <span
-                  :class="['legend-swatch', { 'legend-swatch--dashed': entry.dashed }]"
-                  :style="{
-                    backgroundColor: entry.dashed ? 'transparent' : entry.color,
-                    borderColor: entry.color,
-                  }"
-                />
-                <span class="trend-name" :title="entry.label">{{ entry.label }}</span>
-                <span v-if="trendChart.dualAxis" class="axis-tag">{{
-                  t(entry.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
-                }}</span>
-                <strong>{{ formatRate(entry.value) }}</strong>
-              </span>
-            </template>
-            <template v-else>
-              <span v-for="s in trendChart.series" :key="s.id" class="legend-item">
-                <span
-                  :class="['legend-swatch', { 'legend-swatch--dashed': s.dashed }]"
-                  :style="{
-                    backgroundColor: s.dashed ? 'transparent' : s.color,
-                    borderColor: s.color,
-                  }"
-                />
-                <span class="trend-name" :title="s.label">{{ s.label }}</span>
-                <span v-if="trendChart.dualAxis" class="axis-tag">{{
-                  t(s.axis === 'right' ? 'live.rightAxis' : 'live.leftAxis')
-                }}</span>
-                <span class="text-medium-emphasis"
-                  >{{ t('live.sampledPeak') }} {{ formatRate(s.peak) }}</span
-                >
-              </span>
-            </template>
-          </div>
+            <v-btn value="team" size="x-small">{{ t('live.trendTeam') }}</v-btn>
+            <v-btn value="operators" size="x-small">{{ t('live.trendOperators') }}</v-btn>
+          </v-btn-toggle>
+          <span v-if="trendChart" class="hover-time-pill tabular">
+            {{ hoveredReadout?.secondsLabel ?? t('live.sampledPeak') }}
+          </span>
         </div>
 
         <p v-if="!trendChart" class="text-medium-emphasis">{{ t('live.trendEmpty') }}</p>
-        <svg
-          v-else
-          class="trend-svg tabular"
-          :viewBox="`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`"
-          @mousemove="onChartMove"
-          @mouseleave="hoveredIndex = null"
-        >
-          <!-- Horizontal gridlines synchronized for both Left & Right Y-axes (0%, 25%, 50%, 75%, 100%) -->
-          <line
-            v-for="step in 5"
-            :key="`grid-${step}`"
-            :x1="PLOT_LEFT"
-            :x2="trendChart.plotRight"
-            :y1="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
-            :y2="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
-            class="trend-grid"
-          />
-
-          <!-- Left Y-Axis (DPS, or HPS in HPS-only mode) -->
-          <line
-            :x1="PLOT_LEFT"
-            :x2="PLOT_LEFT"
-            :y1="PLOT_TOP"
-            :y2="PLOT_BOTTOM"
-            :stroke="trendChart.leftAxisColor"
-            class="trend-axis-spine"
-          />
-          <text
-            :x="PLOT_LEFT - 8"
-            :y="12"
-            text-anchor="end"
-            :fill="trendChart.leftAxisColor"
-            class="trend-axis-title"
+        <div v-else class="trend-layout tabular">
+          <div
+            v-for="axis in trendChart.axes"
+            :key="axis.rate"
+            class="trend-legend"
+            :class="`trend-legend--${axis.side}`"
           >
-            {{ trendChart.leftAxisTitle }}
-          </text>
-          <text
-            :x="PLOT_LEFT - 8"
-            :y="PLOT_TOP + 4"
-            text-anchor="end"
-            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
-            class="trend-axis"
-          >
-            {{ formatAxisRate(trendChart.leftCeiling) }}
-          </text>
-          <text
-            :x="PLOT_LEFT - 8"
-            :y="PLOT_TOP + PLOT_HEIGHT / 2 + 4"
-            text-anchor="end"
-            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
-            class="trend-axis"
-          >
-            {{ formatAxisRate(trendChart.leftCeiling / 2) }}
-          </text>
-          <text
-            :x="PLOT_LEFT - 8"
-            :y="PLOT_BOTTOM + 4"
-            text-anchor="end"
-            :fill="trendChart.dualAxis ? trendChart.leftAxisColor : undefined"
-            class="trend-axis"
-          >
-            0
-          </text>
-
-          <!-- Right Y-Axis (HPS in Dual-Axis mode) -->
-          <g v-if="trendChart.dualAxis && trendChart.rightCeiling !== null">
-            <line
-              :x1="trendChart.plotRight"
-              :x2="trendChart.plotRight"
-              :y1="PLOT_TOP"
-              :y2="PLOT_BOTTOM"
-              :stroke="trendChart.rightAxisColor"
-              class="trend-axis-spine"
-            />
-            <text
-              :x="trendChart.plotRight + 8"
-              :y="12"
-              text-anchor="start"
-              :fill="trendChart.rightAxisColor"
-              class="trend-axis-title"
+            <div class="trend-legend-heading">
+              <strong>{{ axis.rate.toUpperCase() }}</strong>
+              <span>{{ t(axis.side === 'right' ? 'live.rightAxis' : 'live.leftAxis') }}</span>
+            </div>
+            <div class="trend-legend-list">
+              <div v-for="s in axis.series" :key="s.id" class="trend-legend-item">
+                <svg width="20" height="8" aria-hidden="true">
+                  <line
+                    x1="0"
+                    x2="20"
+                    y1="4"
+                    y2="4"
+                    :stroke="s.color"
+                    :stroke-width="s.style.lineWidth"
+                    :class="['trend-line', { 'trend-line--dashed': s.style.dashed }]"
+                  />
+                </svg>
+                <span class="trend-name" :title="s.label">{{ s.label }}</span>
+                <span class="trend-value">{{
+                  formatRate(hoveredReadout ? s.samples[hoveredReadout.index]?.value : s.peak)
+                }}</span>
+              </div>
+            </div>
+          </div>
+          <div ref="chartPlot" class="trend-plot">
+            <svg
+              class="trend-svg"
+              :viewBox="`0 0 ${chartWidth} ${CHART_HEIGHT}`"
+              @mousemove="onChartMove"
+              @mouseleave="hoveredIndex = null"
             >
-              {{ trendChart.rightAxisTitle }}
-            </text>
-            <text
-              :x="trendChart.plotRight + 8"
-              :y="PLOT_TOP + 4"
-              text-anchor="start"
-              :fill="trendChart.rightAxisColor"
-              class="trend-axis"
-            >
-              {{ formatAxisRate(trendChart.rightCeiling) }}
-            </text>
-            <text
-              :x="trendChart.plotRight + 8"
-              :y="PLOT_TOP + PLOT_HEIGHT / 2 + 4"
-              text-anchor="start"
-              :fill="trendChart.rightAxisColor"
-              class="trend-axis"
-            >
-              {{ formatAxisRate(trendChart.rightCeiling / 2) }}
-            </text>
-            <text
-              :x="trendChart.plotRight + 8"
-              :y="PLOT_BOTTOM + 4"
-              text-anchor="start"
-              :fill="trendChart.rightAxisColor"
-              class="trend-axis"
-            >
-              0
-            </text>
-          </g>
+              <!-- Both axes use the same grid; each scales to its own measured ceiling. -->
+              <line
+                v-for="step in 5"
+                :key="`grid-${step}`"
+                :x1="trendChart.plotLeft"
+                :x2="trendChart.plotRight"
+                :y1="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
+                :y2="PLOT_TOP + ((step - 1) / 4) * PLOT_HEIGHT"
+                class="trend-grid"
+              />
 
-          <!-- Bottom X-Axis Time Ticks -->
-          <text :x="PLOT_LEFT" :y="CHART_HEIGHT - 5" text-anchor="start" class="trend-axis">
-            {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.start) }) }}
-          </text>
-          <text
-            :x="PLOT_LEFT + trendChart.plotWidth / 2"
-            :y="CHART_HEIGHT - 5"
-            text-anchor="middle"
-            class="trend-axis"
-          >
-            {{
-              t('live.secondsValue', {
-                seconds: oneDecimalFormat.format(trendChart.midSeconds),
-              })
-            }}
-          </text>
-          <text
-            :x="trendChart.plotRight"
-            :y="CHART_HEIGHT - 5"
-            text-anchor="end"
-            class="trend-axis"
-          >
-            {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.end) }) }}
-          </text>
+              <g
+                v-for="axis in trendChart.axes"
+                :key="axis.rate"
+                :text-anchor="axis.side === 'left' ? 'end' : 'start'"
+              >
+                <line
+                  :x1="axis.x"
+                  :x2="axis.x"
+                  :y1="PLOT_TOP"
+                  :y2="PLOT_BOTTOM"
+                  class="trend-axis-spine"
+                />
+                <g :transform="`translate(${axis.x + (axis.side === 'left' ? -8 : 8)}, 0)`">
+                  <text :y="12" class="trend-axis-title">{{ axis.rate.toUpperCase() }}</text>
+                  <text
+                    v-for="fraction in [1, 0.5, 0]"
+                    :key="fraction"
+                    :y="PLOT_BOTTOM - PLOT_HEIGHT * fraction + 4"
+                    class="trend-axis"
+                  >
+                    {{ formatAxisRate(axis.ceiling * fraction) }}
+                  </text>
+                </g>
+              </g>
 
-          <g v-for="s in trendChart.series" :key="`series-${s.id}`">
-            <path
-              v-for="(area, idx) in s.areas"
-              :key="`ta-${idx}`"
-              :d="area"
-              :fill="s.color"
-              class="trend-area"
-            />
-            <path
-              v-for="(stroke, idx) in s.strokes"
-              :key="`ts-${idx}`"
-              :d="stroke"
-              :stroke="s.color"
-              :class="['trend-line', { 'trend-line--dashed': s.dashed }]"
-            />
-          </g>
+              <text
+                :x="trendChart.plotLeft"
+                :y="CHART_HEIGHT - 5"
+                text-anchor="start"
+                class="trend-axis"
+              >
+                {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.start) }) }}
+              </text>
+              <text
+                :x="trendChart.plotLeft + trendChart.plotWidth / 2"
+                :y="CHART_HEIGHT - 5"
+                text-anchor="middle"
+                class="trend-axis"
+              >
+                {{
+                  t('live.secondsValue', {
+                    seconds: oneDecimalFormat.format(trendChart.midSeconds),
+                  })
+                }}
+              </text>
+              <text
+                :x="trendChart.plotRight"
+                :y="CHART_HEIGHT - 5"
+                text-anchor="end"
+                class="trend-axis"
+              >
+                {{ t('live.secondsValue', { seconds: oneDecimalFormat.format(trendChart.end) }) }}
+              </text>
 
-          <g v-if="hoveredReadout">
-            <line
-              :x1="hoveredReadout.x"
-              :x2="hoveredReadout.x"
-              :y1="PLOT_TOP"
-              :y2="PLOT_BOTTOM"
-              class="trend-crosshair"
-            />
-            <circle
-              v-for="entry in hoveredReadout.entries.filter((item) => item.y !== undefined)"
-              :key="`dot-${entry.id}`"
-              :cx="hoveredReadout.x"
-              :cy="entry.y"
-              r="3.8"
-              :fill="entry.color"
-              class="trend-hover-dot"
-            />
-          </g>
-        </svg>
+              <g v-for="axis in trendChart.axes" :key="`lines-${axis.rate}`">
+                <g v-for="s in axis.series" :key="s.id">
+                  <path
+                    v-for="(area, idx) in s.areas"
+                    :key="`ta-${idx}`"
+                    :d="area"
+                    :fill="s.color"
+                    class="trend-area"
+                  />
+                  <path
+                    v-for="(stroke, idx) in s.strokes"
+                    :key="`ts-${idx}`"
+                    :d="stroke"
+                    :stroke="s.color"
+                    :stroke-width="s.style.lineWidth"
+                    :class="['trend-line', { 'trend-line--dashed': s.style.dashed }]"
+                  />
+                </g>
+              </g>
+
+              <g v-if="hoveredReadout">
+                <line
+                  :x1="hoveredReadout.x"
+                  :x2="hoveredReadout.x"
+                  :y1="PLOT_TOP"
+                  :y2="PLOT_BOTTOM"
+                  class="trend-crosshair"
+                />
+                <g v-for="axis in trendChart.axes" :key="axis.rate">
+                  <template v-for="s in axis.series" :key="s.id">
+                    <circle
+                      v-if="s.samples[hoveredReadout.index]"
+                      :cx="hoveredReadout.x"
+                      :cy="s.samples[hoveredReadout.index]?.y"
+                      r="3.8"
+                      :fill="s.color"
+                      class="trend-hover-dot"
+                    />
+                  </template>
+                </g>
+              </g>
+            </svg>
+          </div>
+        </div>
       </section>
     </v-expand-transition>
 
@@ -2394,30 +2272,102 @@ async function copyBattleSummary() {
   color: rgb(var(--v-theme-primary));
 }
 
-.trend-legend {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
-  width: 100%;
-  gap: 4px 12px;
+.trend-card {
+  container: trend / inline-size;
 }
 
-.trend-legend .legend-item {
+.trend-layout {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template: 'left plot right' auto / auto minmax(0, 1fr) auto;
+  align-items: start;
+}
+
+.trend-plot {
+  grid-area: plot;
   min-width: 0;
-  row-gap: 0;
 }
 
-/* Keep the same row height when hovering replaces the peak with a sample. */
-.trend-legend .legend-item > :last-child {
-  grid-column: 2 / -1;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.trend-legend {
+  width: clamp(10.5rem, 19cqw, 14rem);
+  min-width: 0;
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.trend-legend--left {
+  grid-area: left;
+  padding-right: 0.75rem;
+}
+
+.trend-legend--right {
+  grid-area: right;
+  padding-left: 0.75rem;
+}
+
+.trend-legend-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.trend-legend-heading span {
+  color: rgba(var(--v-theme-on-surface), 0.72);
+}
+
+.trend-legend-list {
+  container: legend / inline-size;
+  max-height: 10rem;
+  overflow-y: auto;
+}
+
+.trend-legend-item {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.3rem;
+  padding-block: 2px;
 }
 
 .trend-name {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trend-value {
+  text-align: right;
+}
+
+@container legend (max-width: 9rem) {
+  .trend-legend-item {
+    grid-template-columns: 20px minmax(0, 1fr);
+    row-gap: 0;
+  }
+
+  .trend-value {
+    grid-column: 2;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+}
+
+@container trend (max-width: 46rem) {
+  .trend-layout {
+    grid-template:
+      'plot plot' auto
+      'left right' auto / minmax(0, 1fr) minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  .trend-legend {
+    width: min(100%, 15rem);
+    padding: 0;
+  }
+
+  .trend-legend--right {
+    justify-self: end;
+  }
 }
 
 .trend-svg {
@@ -2434,51 +2384,32 @@ async function copyBattleSummary() {
 }
 
 .trend-axis-spine {
+  stroke: rgba(var(--v-theme-on-surface), 0.36);
   stroke-width: 1;
-  opacity: 0.36;
 }
 
 .trend-axis-title {
+  fill: rgb(var(--v-theme-on-surface));
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.04em;
 }
 
 .trend-axis {
-  fill: rgba(var(--v-theme-on-surface), 0.58);
+  fill: rgba(var(--v-theme-on-surface), 0.72);
   font-size: 10.5px;
 }
 
 .trend-line {
   fill: none;
-  stroke-width: 2.1;
+  vector-effect: non-scaling-stroke;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
 .trend-line--dashed {
-  stroke-dasharray: 5 3.5;
-}
-
-.legend-swatch {
-  width: 10px;
-  height: 3px;
-  border-radius: 999px;
-  flex: 0 0 auto;
-}
-
-.legend-swatch--dashed {
-  height: 0;
-  border-top: 2px dashed;
-  border-radius: 0;
-}
-
-.axis-tag {
-  font-size: 0.66rem;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: rgba(var(--v-theme-on-surface), 0.07);
-  color: rgba(var(--v-theme-on-surface), 0.62);
+  stroke-dasharray: 6 4;
+  stroke-linecap: butt;
 }
 
 .trend-area {

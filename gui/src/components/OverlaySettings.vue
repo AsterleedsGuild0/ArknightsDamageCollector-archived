@@ -17,6 +17,7 @@ import {
   dockModes,
   overlayDefaults,
   widgetLayout,
+  type CurveStyle,
   type OverlayConfig,
   type PositionedId,
   type StatFields as StatFieldsMap,
@@ -75,7 +76,13 @@ const presets: { value: OverlayPreset; title: string }[] = [
   { value: 'hps', title: 'live.overlayPresetHps' },
   { value: 'both', title: 'live.overlayPresetBoth' },
 ];
-const plotFields = ['windowSeconds', 'width', 'height', 'lineWidth'] as const;
+const plotFields = ['windowSeconds', 'width', 'height'] as const;
+const editingRate = ref<'dps' | 'hps'>('dps');
+const styles = computed(() => {
+  const curve = config.value?.widgets.curve;
+  return curve && { dps: curve, hps: curve.hps };
+});
+const lineStyle = computed<CurveStyle | undefined>(() => styles.value?.[editingRate.value]);
 
 function currentPreset(fields: StatFieldsMap): OverlayPreset | null {
   const hasDamage = fields.damage || fields.dps;
@@ -382,26 +389,67 @@ function choosePreset(value: OverlayPreset | null) {
               :label="t(`widgets.${key}`)"
             />
             <v-switch
-              v-if="!live.isMacos"
-              v-model="widget.smooth"
-              :label="t('widgets.smooth')"
-              :hint="t('widgets.smoothHint')"
-              persistent-hint
+              v-model="widget.swapAxes"
+              :label="t('widgets.swapAxes')"
               density="compact"
               color="primary"
-              class="mb-2"
+              hide-details
             />
-            <fieldset class="border-0 my-3">
-              <legend class="text-label-large mb-2">{{ t('widgets.palette') }}</legend>
-              <div class="d-flex flex-wrap ga-2">
-                <ColorField
-                  v-for="(_, index) in widget.palette"
-                  :key="index"
-                  v-model="widget.palette[index]"
-                  :label="t('widgets.line', { number: index + 1 })"
+            <p class="text-caption text-medium-emphasis mb-2">{{ t('widgets.curveStyleHint') }}</p>
+            <v-btn-toggle
+              v-model="editingRate"
+              mandatory
+              variant="tonal"
+              density="compact"
+              color="primary"
+            >
+              <v-btn v-for="(style, rate) in styles" :key="rate" :value="rate">
+                {{ t(`widgets.stats.${rate}`) }}
+                <svg class="ml-2" width="46" height="20" viewBox="0 0 46 20" aria-hidden="true">
+                  <path
+                    :d="style.smooth ? 'M2 15 C12 15 12 5 23 5 S34 15 44 15' : 'M2 15 L23 5 L44 15'"
+                    fill="none"
+                    :stroke="style.palette[0]"
+                    :stroke-width="style.lineWidth"
+                    :stroke-dasharray="style.dashed ? '7 4' : undefined"
+                  />
+                </svg>
+              </v-btn>
+            </v-btn-toggle>
+            <template v-if="lineStyle">
+              <WidgetSlider
+                v-model="lineStyle.lineWidth"
+                field="lineWidth"
+                :label="t('widgets.lineWidth')"
+              />
+              <div class="d-flex flex-wrap ga-4">
+                <v-switch
+                  v-model="lineStyle.dashed"
+                  :label="t('widgets.dashed')"
+                  density="compact"
+                  color="primary"
+                  hide-details
+                />
+                <v-switch
+                  v-model="lineStyle.smooth"
+                  :label="t('widgets.smooth')"
+                  density="compact"
+                  color="primary"
+                  hide-details
                 />
               </div>
-            </fieldset>
+              <fieldset class="border-0 my-3">
+                <legend class="text-label-large mb-2">{{ t('widgets.palette') }}</legend>
+                <div class="d-flex flex-wrap ga-2">
+                  <ColorField
+                    v-for="(_, index) in lineStyle.palette"
+                    :key="index"
+                    v-model="lineStyle.palette[index]"
+                    :label="t('widgets.line', { number: index + 1 })"
+                  />
+                </div>
+              </fieldset>
+            </template>
           </template>
           <TextStyleFields
             v-if="'title' in widget"

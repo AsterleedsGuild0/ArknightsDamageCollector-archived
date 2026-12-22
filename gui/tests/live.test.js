@@ -1395,6 +1395,50 @@ async function liveReplay() {
   return { live, tick };
 }
 
+test('legacy line settings carry over without linking the two palettes', () => {
+  const legacy = { metric: 'hps', lineWidth: 4, smooth: false, palette: ['#010203'] };
+  const { curve } = fillOverlay({ widgets: { curve: legacy } }).widgets;
+  expect(curve.hps).toMatchObject({ lineWidth: 4, smooth: false, dashed: true });
+  expect(curve.hps.palette[0]).toBe('#010203');
+  curve.hps.palette[0] = '#FF0000';
+  expect(curve.palette[0]).toBe('#010203');
+  const dual = fillOverlay({ widgets: { curve: { ...legacy, dualAxis: true } } }).widgets.curve;
+  expect(dual.hps.palette).toEqual(overlayDefaults.widgets.curve.hps.palette);
+  expect(dual.hps.lineWidth).toBe(4);
+});
+
+test('saved styles keep independent stroke settings and palettes across an axis swap', async () => {
+  const { live, tick } = await liveReplay();
+  tick(1, 1, 20, 20);
+  const { curve } = fillOverlay({
+    widgets: {
+      curve: {
+        swapAxes: true,
+        lineWidth: 0,
+        dashed: true,
+        palette: ['#102030'],
+        hps: { lineWidth: 9, smooth: false, dashed: false, palette: ['#AABBCC'] },
+      },
+    },
+  }).widgets;
+  expect(curve).toMatchObject({ swapAxes: true, lineWidth: 1, dashed: true, smooth: true });
+  expect(curve.hps).toMatchObject({ lineWidth: 6, dashed: false, smooth: false });
+  const colors = () =>
+    operatorLines(live.trendColors, live.snapshot.rows, 'all', curve).map(({ rate, color }) => [
+      rate,
+      color,
+    ]);
+  expect(colors()).toEqual([
+    ['dps', '#102030'],
+    ['hps', '#AABBCC'],
+  ]);
+  curve.swapAxes = false;
+  expect(colors()).toEqual([
+    ['dps', '#102030'],
+    ['hps', '#AABBCC'],
+  ]);
+});
+
 test('all operator lines keep their colors and order across rank changes, gaps and history', async () => {
   const { live, tick } = await liveReplay();
   const rows = Array.from({ length: 10 }, (_, i) => ({
@@ -1407,7 +1451,7 @@ test('all operator lines keep their colors and order across rank changes, gaps a
   }));
   tick(1, 1, 155, 20, { rows });
   const lines = (metric = 'all', source = live) =>
-    operatorLines(source.trendColors, source.snapshot.rows, metric, true);
+    operatorLines(source.trendColors, source.snapshot.rows, metric, overlayDefaults.widgets.curve);
   const initial = lines();
   expect(initial.map((line) => line.id)).toEqual(
     rows.flatMap((row) => (row.healing ? [row.id, row.id] : [row.id])),
@@ -1459,7 +1503,12 @@ test('an archived first wave shares its colors with the first displayed wave', a
   });
   tick(2, 1, 20, 2, { rows: [row('C'), row('A')] });
   const lines = (record) =>
-    operatorLines(record.trendColors, record.snapshot.rows, 'damage', false);
+    operatorLines(
+      record.trendColors,
+      record.snapshot.rows,
+      'damage',
+      overlayDefaults.widgets.curve,
+    );
   const [b, c] = lines(live.history[0]);
   const [a, current] = lines(live);
   expect([a.id, b.id, c.id, current.id]).toEqual(['A', 'B', 'C', 'C']);
@@ -2092,6 +2141,7 @@ test('smooth lines pass through every sample without overshooting a jump', () =>
   ).toBe('M0 10 L10 20');
   // A rate that jumps between two samples: SVG y grows downward, from 30 to 0.
   const step = [30, 30, 30, 0, 0, 0].map((y, i) => ({ seconds: i, x: 10 * i, y }));
+  expect(linePath(step, 10, false)).toBe('M0 30 L10 30 L20 30 L30 0 L40 0 L50 0');
   const d = linePath(step);
   expect(d.startsWith('M0 30 C')).toBe(true);
   expect(d.endsWith(' 50 0')).toBe(true);

@@ -267,7 +267,10 @@ const en = {
     height: 'Chart height (px)',
     lineWidth: 'Line width (px)',
     smooth: 'Smooth lines',
-    smoothHint: 'Curves through the average of each short span of game time, without sudden jumps',
+    dashed: 'Dashed lines',
+    swapAxes: 'Swap axes (HPS left, DPS right)',
+    curveStyleHint:
+      'Line styles and axis positions also apply to live and history charts. Damage uses the DPS style. Totals use the first color.',
     palette: 'Line colors',
     line: 'Line {number}',
     offsetY: 'Extra height above the operator (px)',

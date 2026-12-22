@@ -173,6 +173,7 @@ pub fn main() {
         painter,
         game: None,
         base: 0.0,
+        client_width: 0,
         rebuild: true,
         hidden: false,
         seen_game: false,
@@ -263,6 +264,7 @@ struct App {
     game: Option<Game>,
     /// The scale from the game's height, which widget scales multiply.
     base: f32,
+    client_width: i32,
     rebuild: bool,
     hidden: bool,
     seen_game: bool,
@@ -746,9 +748,11 @@ impl App {
                     .each_ref()
                     .map(|p| p.as_ref().map(|p| p.width))
         });
-        if self.rebuild || base != self.base || resized {
+        let client_width = (client.right - client.left).max(96);
+        if self.rebuild || base != self.base || resized || client_width != self.client_width {
             self.rebuild = false;
             self.base = base;
+            self.client_width = client_width;
             let notice = self.collector.notice(&self.board);
             let phase = crate::status::phase(
                 &self.board,
@@ -786,7 +790,13 @@ impl App {
                 status_dot,
             };
             for (id, window) in &mut game.widgets {
-                let natural = scene.picture(*id, base, None, &mut self.painter);
+                let mut natural = scene.picture(*id, base, None, &mut self.painter);
+                // A narrow game window can need the same two-column footer as a narrow dock.
+                if *id == WidgetId::Curve
+                    && natural.as_ref().is_some_and(|p| p.width > client_width)
+                {
+                    natural = scene.picture(*id, base, Some(client_width), &mut self.painter);
+                }
                 let compact = fit(*id, natural.as_ref()).map(|limit| {
                     limit.and_then(|width| scene.picture(*id, base, Some(width), &mut self.painter))
                 });
