@@ -24,7 +24,7 @@ QtObject {
     function onFrame(line) {
         let f;
         try { f = JSON.parse(line); } catch (err) { return; }
-        if (f.schema_version !== 3 && f.schema_version !== 4) return;
+        if (f.schema_version !== 3 && f.schema_version !== 4 && f.schema_version !== 5) return;
         const nextGroup = `${f.capture_id}/${f.stream_id}/${f.round_marker}`;
         if (nextGroup === group && f.sequence <= sequence) return;
         if (nextGroup !== group || f.sequence !== sequence + 1 || f.estimated !== estimated

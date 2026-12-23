@@ -18,6 +18,17 @@ pub(crate) struct OperatorDamage {
     pub healing: f64,
 }
 
+/// Cumulative damage and healing for one deployed operator instance, identified by owning seat and
+/// card UID. Omitted by the built-in read-only collector, which only observes aggregated tables.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OperatorInstance {
+    pub key: String,
+    pub card_uid: u32,
+    pub player_index: u32,
+    #[serde(flatten)]
+    pub counters: OperatorDamage,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Frame {
     pub round_marker: u64,
@@ -26,7 +37,13 @@ pub(crate) struct Frame {
     pub ended: bool,
     /// The current view is local, but the cumulative table may include another view.
     pub estimated: bool,
+    /// Local player's seat index when verified, for matching `player_index` fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_seat: Option<u32>,
     pub operators: BTreeMap<String, OperatorDamage>,
+    /// Optional per-instance cumulative breakdown from an instance-aware collector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<OperatorInstance>,
     /// Where this player's operators stand; only during battles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<Board>,
@@ -52,6 +69,10 @@ pub(crate) struct UnitTile {
     pub col: u32,
     pub row: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u32>,
 }
 
 pub(crate) struct Observation {
@@ -72,7 +93,7 @@ impl RoundHistory {
     }
 
     pub fn observe(&mut self, mut frame: Frame) -> Option<&Observation> {
-        let counters_carried_forward = frame.operators.is_empty();
+        let counters_carried_forward = frame.operators.is_empty() && frame.instances.is_empty();
         let resumed = std::mem::take(&mut self.resumed) && !frame.ended;
         let previous = self
             .last
@@ -85,7 +106,8 @@ impl RoundHistory {
                     || counters_carried_forward
                     || (!last.counters_carried_forward
                         && last.frame.estimated == frame.estimated
-                        && last.frame.operators == frame.operators))
+                        && last.frame.operators == frame.operators
+                        && last.frame.instances == frame.instances))
             {
                 return None;
             }
@@ -94,6 +116,7 @@ impl RoundHistory {
                     return None;
                 }
                 frame.operators.clone_from(&last.frame.operators);
+                frame.instances.clone_from(&last.frame.instances);
                 frame.estimated = last.frame.estimated;
             }
             if !resumed
@@ -276,6 +299,7 @@ mod tests {
             game_seconds: 2.5,
             ended: false,
             estimated: false,
+            local_seat: Some(1),
             operators: [(
                 "char_test".into(),
                 OperatorDamage {
@@ -287,6 +311,7 @@ mod tests {
                 },
             )]
             .into(),
+            instances: Vec::new(),
             board: Some(Board {
                 level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01".into(),
                 width: 55,
@@ -296,10 +321,48 @@ mod tests {
                     col: 4,
                     row: 30,
                     height: 0,
+                    card_uid: Some(40),
+                    player_index: Some(1),
                 }],
                 camera: None,
             }),
         }
+    }
+
+    #[test]
+    fn v5_carries_instances_forward_and_omits_empty_instances_in_jsonl() {
+        let mut history = RoundHistory::default();
+        let mut live = frame(1, 50.0);
+        live.instances.push(OperatorInstance {
+            key: "char_test".into(),
+            card_uid: 40,
+            player_index: 1,
+            counters: OperatorDamage {
+                physical: 50.0,
+                arts: 0.25,
+                true_damage: 0.0,
+                elemental: 4.5,
+                healing: 17.25,
+            },
+        });
+        assert!(history.observe(live.clone()).is_some());
+        let carried = history
+            .observe(Frame {
+                ended: true,
+                operators: BTreeMap::new(),
+                instances: Vec::new(),
+                board: None,
+                ..live.clone()
+            })
+            .unwrap();
+        assert!(carried.counters_carried_forward);
+        assert_eq!(carried.frame.instances, live.instances);
+
+        let empty_json = serde_json::to_value(frame(2, 10.0)).unwrap();
+        assert_eq!(empty_json["local_seat"], 1);
+        assert!(empty_json.get("instances").is_none());
+        assert_eq!(empty_json["board"]["units"][0]["card_uid"], 40);
+        assert_eq!(empty_json["board"]["units"][0]["player_index"], 1);
     }
 
     #[test]

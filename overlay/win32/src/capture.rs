@@ -3,7 +3,7 @@
 use crate::protocol::{CameraKey, Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION, board_key};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,6 +15,17 @@ pub const WINDOW: f64 = 5.0;
 /// Game time kept for the curve: its longest span plus the span behind its oldest rate.
 const HISTORY: f64 = 600.0 + WINDOW;
 
+/// Cumulative damage and healing for one deployed operator instance, identified by `(player_index,
+/// card_uid)`. Optional in JSONL v5; emitted only by instance-aware collectors.
+#[derive(Clone, Deserialize)]
+pub(crate) struct OperatorInstance {
+    pub key: String,
+    pub card_uid: u32,
+    pub player_index: u32,
+    #[serde(flatten)]
+    counters: Counters,
+}
+
 #[derive(Clone, Deserialize)]
 pub(crate) struct Entry {
     schema_version: u32,
@@ -25,7 +36,11 @@ pub(crate) struct Entry {
     ended: bool,
     counters_carried_forward: bool,
     estimated: bool,
+    #[serde(default)]
+    local_seat: Option<u32>,
     operators: BTreeMap<String, Counters>,
+    #[serde(default)]
+    instances: Vec<OperatorInstance>,
     #[serde(default)]
     board: Option<Placement>,
 }
@@ -46,6 +61,10 @@ pub struct UnitTile {
     pub col: u32,
     pub row: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_index: Option<u32>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -71,23 +90,48 @@ impl Entry {
             || self.game_seconds < 0.0
             || !self.game_seconds.is_finite()
             || self.counters_carried_forward && !self.ended
+            || self.local_seat.is_some_and(|seat| seat == 0)
+            || self.instances.len() > 256
         {
             return false;
         }
+        let valid_parts = |c: Counters| {
+            [c.physical, c.arts, c.true_damage, c.elemental, c.healing]
+                .into_iter()
+                .all(|n| n.is_finite() && n >= 0.0)
+        };
         let (mut damage, mut healing) = (0.0, 0.0);
         for (key, c) in &self.operators {
-            if !key.starts_with("char_")
-                || key.len() > 256
-                || [c.physical, c.arts, c.true_damage, c.elemental, c.healing]
-                    .into_iter()
-                    .any(|n| n < 0.0)
-            {
+            if !key.starts_with("char_") || key.len() > 256 || !valid_parts(*c) {
                 return false;
             }
             damage += c.damage();
             healing += c.healing;
         }
-        damage.is_finite() && healing.is_finite()
+        if !damage.is_finite() || !healing.is_finite() {
+            return false;
+        }
+        if !self.instances.is_empty() {
+            let mut seen = BTreeSet::new();
+            let (mut inst_damage, mut inst_healing) = (0.0, 0.0);
+            for inst in &self.instances {
+                if !inst.key.starts_with("char_")
+                    || inst.key.len() > 256
+                    || inst.card_uid == 0
+                    || inst.player_index == 0
+                    || !seen.insert((inst.player_index, inst.card_uid))
+                    || !valid_parts(inst.counters)
+                {
+                    return false;
+                }
+                inst_damage += inst.counters.damage();
+                inst_healing += inst.counters.healing;
+            }
+            if !inst_damage.is_finite() || !inst_healing.is_finite() {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -104,6 +148,8 @@ impl Placement {
                     && unit.col < self.width
                     && unit.row < self.height
                     && unit.height <= 1
+                    && unit.card_uid.is_none_or(|uid| uid > 0)
+                    && unit.player_index.is_none_or(|seat| seat > 0)
             })
     }
 }
@@ -129,6 +175,8 @@ pub struct Row {
 }
 
 pub type Totals = BTreeMap<String, f64>;
+pub type InstanceId = (u32, u32);
+pub type InstanceTotals = BTreeMap<InstanceId, f64>;
 
 /// One line of the round: cumulative damage and healing per operator at a game time.
 #[derive(Clone, Default)]
@@ -139,6 +187,8 @@ pub struct Sample {
     pub seconds: f64,
     pub damage: Totals,
     pub healing: Totals,
+    pub instance_damage: InstanceTotals,
+    pub instance_healing: InstanceTotals,
 }
 
 /// Walk the window once per series instead of rescanning five seconds of
@@ -205,6 +255,50 @@ fn rate_for(
     rates(samples, at, key, healing).next()?.1
 }
 
+fn instance_rate_for(
+    samples: &VecDeque<Sample>,
+    at: usize,
+    id: InstanceId,
+    healing: bool,
+) -> Option<f64> {
+    let values: fn(&Sample) -> &InstanceTotals = if healing {
+        |s| &s.instance_healing
+    } else {
+        |s| &s.instance_damage
+    };
+    let cutoff = samples[at].seconds;
+    let start = samples
+        .partition_point(|s| cutoff - s.seconds >= WINDOW)
+        .saturating_sub(1);
+    let mut base = start;
+    let mut rate = None;
+    for idx in start..=at {
+        let now = &samples[idx];
+        if now.carried || !values(now).contains_key(&id) {
+            base = idx + 1;
+            rate = None;
+            continue;
+        }
+        if idx > base {
+            let prev = &samples[idx - 1];
+            if !(0.0..=MAX_SAMPLE_GAP_SECONDS).contains(&(now.seconds - prev.seconds)) {
+                base = idx;
+            }
+        }
+        while base < idx && now.seconds - samples[base + 1].seconds >= WINDOW {
+            base += 1;
+        }
+        let span = now.seconds - samples[base].seconds;
+        if idx == at && span >= 1.0 {
+            rate = values(now)
+                .get(&id)
+                .zip(values(&samples[base]).get(&id))
+                .and_then(|(&end, &begin)| (end >= begin).then_some((end - begin) / span));
+        }
+    }
+    rate
+}
+
 /// An operator's counter in `totals`; one without a counter has 0.
 pub fn total(totals: &Totals, key: &str) -> f64 {
     totals.get(key).copied().unwrap_or(0.0)
@@ -267,7 +361,9 @@ pub struct Board {
     display_round: u64,
     rate_segment: u64,
     observed_at_ms: Option<f64>,
+    local_seat: Option<u32>,
     latest_breakdown: BTreeMap<String, Counters>,
+    latest_instances: BTreeMap<InstanceId, OperatorInstance>,
     ended: bool,
     frozen: bool,
     delayed: bool,
@@ -310,7 +406,9 @@ impl Board {
             display_round: 0,
             rate_segment: 0,
             observed_at_ms: None,
+            local_seat: None,
             latest_breakdown: BTreeMap::new(),
+            latest_instances: BTreeMap::new(),
             ended: false,
             frozen: false,
             delayed: false,
@@ -362,6 +460,7 @@ impl Board {
                 seconds,
                 damage,
                 healing,
+                ..Default::default()
             });
         }
         board
@@ -467,13 +566,23 @@ impl Board {
             self.clear_samples();
         }
         let (mut damage, mut healing) = (Totals::new(), Totals::new());
+        let (mut instance_damage, mut instance_healing) =
+            (InstanceTotals::new(), InstanceTotals::new());
         self.unpublished = true;
         self.ended = entry.ended;
         self.observed_at_ms = observed_ms();
+        self.local_seat = entry.local_seat;
         self.latest_breakdown = entry.operators;
+        self.latest_instances.clear();
         for (key, c) in &self.latest_breakdown {
             damage.insert(key.clone(), c.damage());
             healing.insert(key.clone(), c.healing);
+        }
+        for inst in entry.instances {
+            let id = (inst.player_index, inst.card_uid);
+            instance_damage.insert(id, inst.counters.damage());
+            instance_healing.insert(id, inst.counters.healing);
+            self.latest_instances.insert(id, inst);
         }
         self.placement = entry
             .board
@@ -508,6 +617,8 @@ impl Board {
             seconds: entry.game_seconds,
             damage,
             healing,
+            instance_damage,
+            instance_healing,
         });
     }
 
@@ -516,7 +627,9 @@ impl Board {
         self.unpublished = false;
         self.samples.clear();
         self.observed_at_ms = None;
+        self.local_seat = None;
         self.latest_breakdown.clear();
+        self.latest_instances.clear();
         self.ended = false;
         self.rate_segment = self.rate_segment.saturating_add(1);
     }
@@ -562,7 +675,9 @@ impl Board {
                 ended: self.ended,
                 counters_carried_forward: last.carried,
                 estimated: last.estimated,
+                local_seat: self.local_seat,
                 operators: self.latest_breakdown.clone(),
+                instances: self.latest_instances.values().cloned().collect(),
                 board: None,
             },
             self.observed_at_ms,
@@ -1029,6 +1144,137 @@ impl Board {
             .collect();
         rows.sort_by(|a, b| b.damage.total_cmp(&a.damage));
         rows
+    }
+
+    fn recent_instance_rate(&self, id: InstanceId, healing: bool) -> Option<f64> {
+        if self.delayed || self.frozen || self.last_record < self.fresh_from {
+            return None;
+        }
+        let at = self.samples.len().checked_sub(1)?;
+        instance_rate_for(&self.samples, at, id, healing)
+    }
+
+    /// Cumulative and recent figures for one deployed operator instance `(player_index, card_uid)`,
+    /// when the active collector reports per-instance breakdowns.
+    pub fn instance_row(&self, player_index: u32, card_uid: u32) -> Option<Row> {
+        let last = self.samples.back()?;
+        let id = (player_index, card_uid);
+        let inst = self.latest_instances.get(&id)?;
+        let seconds = self.measured_seconds();
+        let damage = last
+            .instance_damage
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| inst.counters.damage())
+            .max(0.0);
+        let healing = last
+            .instance_healing
+            .get(&id)
+            .copied()
+            .unwrap_or(inst.counters.healing)
+            .max(0.0);
+        let seat_damage: f64 = last
+            .instance_damage
+            .iter()
+            .filter(|((seat, _), _)| *seat == player_index)
+            .map(|(_, &v)| v)
+            .sum();
+        let seat_healing: f64 = last
+            .instance_healing
+            .iter()
+            .filter(|((seat, _), _)| *seat == player_index)
+            .map(|(_, &v)| v)
+            .sum();
+        let (sum_damage, sum_healing) = if self.local_seat == Some(player_index) {
+            let local_damage: f64 = last.damage.values().sum();
+            let local_healing: f64 = last.healing.values().sum();
+            (
+                if local_damage > 0.0 {
+                    local_damage
+                } else {
+                    seat_damage
+                },
+                if local_healing > 0.0 {
+                    local_healing
+                } else {
+                    seat_healing
+                },
+            )
+        } else {
+            (seat_damage, seat_healing)
+        };
+        Some(Row {
+            key: inst.key.clone(),
+            estimated: last.estimated,
+            damage,
+            share: if sum_damage > 0.0 {
+                (damage / sum_damage).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            average_dps: seconds.map(|s| (damage / s).max(0.0)),
+            dps: self.recent_instance_rate(id, false),
+            healing,
+            healing_share: if sum_healing > 0.0 {
+                (healing / sum_healing).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            average_hps: seconds.map(|s| (healing / s).max(0.0)),
+            hps: self.recent_instance_rate(id, true),
+            physical: inst.counters.physical.max(0.0),
+            arts: inst.counters.arts.max(0.0),
+            true_damage: inst.counters.true_damage.max(0.0),
+            elemental: inst.counters.elemental.max(0.0),
+        })
+    }
+
+    /// Operator rows paired with their deployed tiles for head labels. Uses exact per-instance
+    /// figures when supplied for `(player_index, card_uid)` (with `copies = 1`); otherwise falls
+    /// back to aggregated local rows only for local or unattributed tiles.
+    pub fn head_targets(&self) -> Vec<(UnitTile, Row, usize)> {
+        let Some(placement) = self.placement() else {
+            return Vec::new();
+        };
+        let is_local = |unit: &UnitTile| match (unit.player_index, self.local_seat) {
+            (Some(seat), Some(local)) => seat == local,
+            _ => true,
+        };
+        let mut local_copies: BTreeMap<&str, usize> = BTreeMap::new();
+        for unit in &placement.units {
+            if is_local(unit) {
+                *local_copies.entry(unit.key.as_str()).or_insert(0) += 1;
+            }
+        }
+        let rows: BTreeMap<String, Row> = self
+            .rows()
+            .into_iter()
+            .map(|row| (row.key.clone(), row))
+            .collect();
+        placement
+            .units
+            .iter()
+            .filter_map(|unit| {
+                if let (Some(seat), Some(uid)) = (unit.player_index, unit.card_uid)
+                    && let Some(row) = self.instance_row(seat, uid)
+                {
+                    return Some((unit.clone(), row, 1));
+                }
+                if !is_local(unit) {
+                    return None;
+                }
+                let row = rows.get(&unit.key)?;
+                let copies = local_copies.get(unit.key.as_str()).copied().unwrap_or(1);
+                Some((
+                    unit.clone(),
+                    Row {
+                        key: row.key.clone(),
+                        ..*row
+                    },
+                    copies,
+                ))
+            })
+            .collect()
     }
 }
 
@@ -2791,6 +3037,191 @@ mod tests {
             let next = &board.rows()[0];
             assert_eq!((next.damage, next.dps, next.hps), (19.0, None, None));
             assert_eq!(snapshot(&board).group_state, Some("active"));
+        }
+    }
+
+    #[test]
+    fn v5_instances_resolve_duplicate_operators_and_teammates_independently() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let make = |seq: u64, t: f64, a: f64, b: f64, mate: f64| -> Entry {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "stream_id": 1,
+                "sequence": seq,
+                "round_marker": 7,
+                "game_seconds": t,
+                "ended": false,
+                "counters_carried_forward": false,
+                "estimated": false,
+                "local_seat": 1,
+                "operators": {
+                    "char_103_angel": {
+                        "physical": a + b, "arts": 0.0, "true_damage": 0.0,
+                        "elemental": 0.0, "healing": 0.0
+                    }
+                },
+                "instances": [
+                    {
+                        "key": "char_103_angel", "card_uid": 101, "player_index": 1,
+                        "physical": a, "arts": 0.0, "true_damage": 0.0,
+                        "elemental": 0.0, "healing": 0.0
+                    },
+                    {
+                        "key": "char_103_angel", "card_uid": 102, "player_index": 1,
+                        "physical": b, "arts": 0.0, "true_damage": 0.0,
+                        "elemental": 0.0, "healing": 0.0
+                    },
+                    {
+                        "key": "char_103_angel", "card_uid": 201, "player_index": 2,
+                        "physical": mate, "arts": 0.0, "true_damage": 0.0,
+                        "elemental": 0.0, "healing": 10.0
+                    }
+                ],
+                "board": {
+                    "level": "Activities/ACT3AUTOCHESS/level_act3autochess_m01",
+                    "width": 55,
+                    "height": 36,
+                    "units": [
+                        { "key": "char_103_angel", "col": 3, "row": 5, "height": 1, "card_uid": 101, "player_index": 1 },
+                        { "key": "char_103_angel", "col": 4, "row": 5, "height": 1, "card_uid": 102, "player_index": 1 },
+                        { "key": "char_103_angel", "col": 8, "row": 5, "height": 1, "card_uid": 201, "player_index": 2 }
+                    ]
+                }
+            }))
+            .unwrap()
+        };
+        let e1 = event(1, 7, Phase::Capturing);
+        let e2 = event(2, 7, Phase::Capturing);
+        board.follow(e1, now);
+        board.observe(make(1, 1.0, 100.0, 20.0, 50.0), now);
+        board.follow(e2, now);
+        board.observe(make(2, 3.0, 300.0, 100.0, 150.0), now);
+
+        let targets = board.head_targets();
+        assert_eq!(targets.len(), 3);
+        let by_uid = |uid: u32| {
+            targets
+                .iter()
+                .find(|(u, _, _)| u.card_uid == Some(uid))
+                .expect("instance target")
+        };
+        let (_, first, c1) = by_uid(101);
+        assert_eq!(*c1, 1);
+        assert_eq!(first.damage, 300.0);
+        assert!((first.share - 0.75).abs() < 1e-9);
+        assert_eq!(first.dps, Some(100.0));
+
+        let (_, second, c2) = by_uid(102);
+        assert_eq!(*c2, 1);
+        assert_eq!(second.damage, 100.0);
+        assert!((second.share - 0.25).abs() < 1e-9);
+        assert_eq!(second.dps, Some(40.0));
+
+        let (_, mate, cm) = by_uid(201);
+        assert_eq!(*cm, 1);
+        assert_eq!(mate.damage, 150.0);
+        assert!((mate.share - 1.0).abs() < 1e-9);
+        assert_eq!(mate.dps, Some(50.0));
+        assert_eq!(mate.healing, 10.0);
+    }
+
+    #[test]
+    fn head_targets_never_attribute_local_totals_to_teammate_tiles_without_instances() {
+        let mut board = Board::new(None);
+        let now = Instant::now();
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "stream_id": 1,
+            "sequence": 1,
+            "round_marker": 9,
+            "game_seconds": 4.0,
+            "ended": false,
+            "counters_carried_forward": false,
+            "estimated": false,
+            "local_seat": 1,
+            "operators": {
+                "char_103_angel": {
+                    "physical": 400.0, "arts": 0.0, "true_damage": 0.0,
+                    "elemental": 0.0, "healing": 0.0
+                }
+            },
+            "board": {
+                "level": "Activities/ACT3AUTOCHESS/level_act3autochess_m01",
+                "width": 55,
+                "height": 36,
+                "units": [
+                    { "key": "char_103_angel", "col": 3, "row": 5, "height": 1, "card_uid": 101, "player_index": 1 },
+                    { "key": "char_103_angel", "col": 4, "row": 5, "height": 1, "card_uid": 102, "player_index": 1 },
+                    { "key": "char_103_angel", "col": 8, "row": 5, "height": 1, "card_uid": 201, "player_index": 2 }
+                ]
+            }
+        }))
+        .unwrap();
+        let e1 = event(1, 9, Phase::Capturing);
+        board.follow(e1, now);
+        board.observe(entry, now);
+
+        let targets = board.head_targets();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|(u, row, copies)| {
+            u.player_index == Some(1) && row.damage == 400.0 && *copies == 2
+        }));
+    }
+
+    #[test]
+    fn rejects_invalid_v5_instance_and_seat_fields() {
+        let base = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "stream_id": 1,
+            "sequence": 1,
+            "round_marker": 1,
+            "game_seconds": 1.0,
+            "ended": false,
+            "counters_carried_forward": false,
+            "estimated": false,
+            "local_seat": 1,
+            "operators": {
+                "char_103_angel": {
+                    "physical": 10.0, "arts": 0.0, "true_damage": 0.0,
+                    "elemental": 0.0, "healing": 0.0
+                }
+            }
+        });
+        let bad_cases = [
+            {
+                let mut v = base.clone();
+                v["local_seat"] = 0.into();
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["instances"] = serde_json::json!([
+                    {"key":"char_103_angel","card_uid":101,"player_index":1,"physical":5.0,"arts":0.0,"true_damage":0.0,"elemental":0.0,"healing":0.0},
+                    {"key":"char_103_angel","card_uid":101,"player_index":1,"physical":5.0,"arts":0.0,"true_damage":0.0,"elemental":0.0,"healing":0.0}
+                ]);
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["instances"] = serde_json::json!([
+                    {"key":"char_103_angel","card_uid":0,"player_index":1,"physical":5.0,"arts":0.0,"true_damage":0.0,"elemental":0.0,"healing":0.0}
+                ]);
+                v
+            },
+            {
+                let mut v = base.clone();
+                v["instances"] = serde_json::json!([
+                    {"key":"char_103_angel","card_uid":101,"player_index":1,"physical":-1.0,"arts":0.0,"true_damage":0.0,"elemental":0.0,"healing":0.0}
+                ]);
+                v
+            },
+        ];
+        for bad in bad_cases {
+            let mut line = serde_json::to_vec(&bad).unwrap();
+            line.push(b'\n');
+            let mut input = Input::default();
+            assert!(input.feed(&line, |_| {}).is_err(), "accepted invalid {bad}");
         }
     }
 }

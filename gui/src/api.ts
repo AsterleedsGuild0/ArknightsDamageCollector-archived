@@ -9,6 +9,7 @@ export type Language = 'system' | 'en' | 'zh-CN';
 export interface Settings {
   overlay: Record<string, unknown>;
   outputDir: string;
+  collectorPath: string;
   language: Language;
   autoUpdateOperators: boolean;
   operatorsUrl: string;
@@ -83,12 +84,13 @@ export type CommandError =
       path: string;
       detail: string;
     }
-  | { kind: 'overlayMissing'; path: string }
+  | { kind: 'overlayMissing' | 'collectorMissing'; path: string }
   | { kind: 'gameEnvironment'; variable: string }
   | {
       kind:
         | 'overlayChanged'
         | 'relativeCaptureDir'
+        | 'relativeCollectorPath'
         | 'operatorsUrl'
         | 'liveStopped'
         | 'alreadyRunning'
@@ -209,7 +211,14 @@ export interface LiveSnapshot {
     level: string;
     width: number;
     height: number;
-    units: { key: string; col: number; row: number; height: number }[];
+    units: {
+      key: string;
+      col: number;
+      row: number;
+      height: number;
+      card_uid?: number;
+      player_index?: number;
+    }[];
   } | null;
 }
 

@@ -26,6 +26,9 @@ pub struct Settings {
     pub overlay: OverlayConfig,
     /// Capture directory for the collector; empty keeps the collector default.
     pub output_dir: String,
+    /// Optional path to an external JSONL collector executable; empty uses the bundled read-only
+    /// collector. Never downloads binaries or loads in-process libraries.
+    pub collector_path: String,
     pub language: Language,
     /// Downloads the operator name table when the GUI starts.
     pub auto_update_operators: bool,
@@ -265,6 +268,7 @@ impl Default for Settings {
         Self {
             overlay: Map::new(),
             output_dir: String::new(),
+            collector_path: String::new(),
             language: Language::System,
             auto_update_operators: true,
             operators_url: String::new(),
@@ -279,6 +283,12 @@ impl Settings {
         if self.output_dir().is_some_and(|dir| !dir.is_absolute()) {
             return Err(Error::RelativeCaptureDir);
         }
+        if self
+            .collector_path()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(Error::RelativeCollectorPath);
+        }
         // The GUI's content security policy lets it download only over HTTPS.
         let url = self.operators_url.trim();
         if !url.is_empty() && !url.starts_with("https://") {
@@ -287,17 +297,21 @@ impl Settings {
         Ok(())
     }
 
-    /// Overlay options. `output_dir` is the capture directory and `operators` the name table, as
-    /// the overlay process sees them, which differs from local paths under Wine. The collector
-    /// always gets `--allow-uac`: it asks for UAC only when Windows denies the read handle to the
-    /// verified client, and pressing Start is the user's opt-in to that one prompt.
+    /// Overlay options. `collector`, `output_dir`, and `operators` are paths as the overlay
+    /// process sees them, which differs from local paths under Wine. The collector always gets
+    /// `--allow-uac`: it asks for UAC only when Windows denies the read handle to the verified
+    /// client, and pressing Start is the user's opt-in to that one prompt.
     #[cfg(any(not(target_os = "macos"), test))]
     pub fn overlay_args(
         &self,
+        collector: Option<OsString>,
         output_dir: Option<OsString>,
         operators: Option<OsString>,
     ) -> Vec<OsString> {
         let mut args = Vec::new();
+        if let Some(collector) = collector {
+            args.extend(["--collector".into(), collector]);
+        }
         if let Some(dir) = output_dir {
             args.extend(["--output-dir".into(), dir]);
         }
@@ -428,6 +442,12 @@ impl Settings {
     pub fn output_dir(&self) -> Option<PathBuf> {
         let dir = self.output_dir.trim();
         (!dir.is_empty()).then(|| PathBuf::from(dir))
+    }
+
+    /// The configured external collector executable, if any.
+    pub fn collector_path(&self) -> Option<PathBuf> {
+        let path = self.collector_path.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path))
     }
 }
 
@@ -715,6 +735,7 @@ mod tests {
             overlay: serde_json::from_str(r#"{"keepSeconds":30,"widgets":{"meter":{"x":0.2}}}"#)
                 .unwrap(),
             output_dir: "/tmp/captures".into(),
+            collector_path: "/tmp/custom-collector.exe".into(),
             language: Language::SimplifiedChinese,
             auto_update_operators: false,
             operators_url: "https://mirror.example/battle_data.json".into(),
@@ -755,6 +776,25 @@ mod tests {
             .validate()
             .is_ok()
         );
+        assert!(matches!(
+            Settings {
+                collector_path: "--collector".into(),
+                ..Settings::default()
+            }
+            .validate(),
+            Err(Error::RelativeCollectorPath)
+        ));
+        assert!(
+            Settings {
+                collector_path: std::env::temp_dir()
+                    .join("custom-collector.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                ..Settings::default()
+            }
+            .validate()
+            .is_ok()
+        );
         assert!(
             Settings {
                 operators_url: "http://mirror.example/battle_data.json".into(),
@@ -773,10 +813,13 @@ mod tests {
             ..Settings::default()
         };
         let args = settings.overlay_args(
+            Some(r"Z:\tmp\custom-collector.exe".into()),
             Some(r"Z:\tmp\captures".into()),
             Some(r"Z:\tmp\operators.json".into()),
         );
         let expected = [
+            "--collector",
+            r"Z:\tmp\custom-collector.exe",
             "--output-dir",
             r"Z:\tmp\captures",
             "--allow-uac",
@@ -788,7 +831,7 @@ mod tests {
         assert_eq!(args, expected.map(OsString::from));
         // Without a language, the overlay gets no `--lang` and detects the system language.
         assert_eq!(
-            Settings::default().overlay_args(None, None),
+            Settings::default().overlay_args(None, None, None),
             [OsString::from("--allow-uac")]
         );
     }

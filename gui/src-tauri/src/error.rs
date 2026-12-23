@@ -22,9 +22,13 @@ pub enum Error {
         detail: String,
     },
     RelativeCaptureDir,
+    RelativeCollectorPath,
     OperatorsUrl,
     AlreadyRunning,
     OverlayMissing {
+        path: String,
+    },
+    CollectorMissing {
         path: String,
     },
     #[cfg(all(unix, not(target_os = "macos")))]

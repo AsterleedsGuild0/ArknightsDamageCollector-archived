@@ -170,6 +170,8 @@ mod tests {
             col,
             row,
             height: 0,
+            card_uid: None,
+            player_index: None,
         }
     }
 

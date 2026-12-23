@@ -62,6 +62,10 @@ pub struct Unit {
     col: u32,
     row: u32,
     height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    player_index: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,6 +126,8 @@ impl Snapshot {
                             && unit.col < board.width
                             && unit.row < board.height
                             && unit.height <= 1
+                            && unit.card_uid.is_none_or(|uid| uid > 0)
+                            && unit.player_index.is_none_or(|seat| seat > 0)
                     })
             })
             && [

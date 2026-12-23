@@ -20,7 +20,7 @@ TestCase {
         const operators = { char_100_alpha: counters(a) };
         if (b !== undefined) operators.char_101_beta = counters(b);
         meter.onFrame(JSON.stringify(Object.assign({
-            schema_version: 4, capture_id: "test", stream_id: 1, round_marker: 1,
+            schema_version: 5, capture_id: "test", stream_id: 1, round_marker: 1,
             sequence: meter.sequence + 1, game_seconds: t, estimated: false,
             ended: false, counters_carried_forward: false, operators: operators
         }, overrides)));
@@ -38,10 +38,12 @@ TestCase {
         compare(row("alpha").dps, "50/s");
     }
 
-    function test_existing_v3_captures_still_show_rates() {
+    function test_existing_v3_and_v4_captures_still_show_rates() {
         frame(1, 100, undefined, { schema_version: 3 });
         frame(2, 120, undefined, { schema_version: 3 });
         compare(row("alpha").dps, "20/s");
+        frame(3, 150, undefined, { schema_version: 4 });
+        compare(row("alpha").dps, "25/s");
     }
 
     function test_settlement_correction_keeps_the_total_without_negative_dps() {

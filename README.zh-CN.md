@@ -97,7 +97,7 @@ GUI 和覆盖层提供英文和简体中文界面。默认跟随系统语言：�
 bash scripts/dist-macos.sh
 ```
 
-## JSONL v4（Windows 和 Linux/Proton）
+## JSONL v5（Windows 和 Linux/Proton）
 
 一行是一份累计快照，不是伤害事件。按 `capture_id`、`stream_id`、`round_marker` 分组。重新连接客户端会分配新的流编号。分组标记不是游戏 HUD 回合号：同一回合内的普通战斗和联防分别分组，战斗重启、时钟回退或战斗中累计表重置也会开始新分组。
 
@@ -109,18 +109,20 @@ bash scripts/dist-macos.sh
 
 | 字段 | 含义 |
 | --- | --- |
-| `schema_version` | 当前为 `4`；版本 3 没有 `board.camera`，版本 2 还没有 `sequence` 和 `estimated`，版本 1 还没有 `healing` 和 `board` |
+| `schema_version` | 当前为 `5`；版本 4 没有 `local_seat`、`instances` 以及 `board.units` 的实例/归属字段（`card_uid`、`player_index`）；版本 3 没有 `board.camera`，版本 2 还没有 `sequence` 和 `estimated`，版本 1 还没有 `healing` 和 `board` |
 | `source_layout` | 采集端使用的布局标识；不是可移植的进程地址 |
 | `capture_id`、`stream_id` | 此次采集及此项客户端连接的编号 |
 | `sequence` | 流内递增的观测序号，与覆盖层状态事件共用。读取计数后发现的视角变化单独占用一个序号。不要跨越序号缺口计算速率。 |
 | `estimated` | `true` 表示累计计数的归属不确定，适用于伤害、治疗及据此计算的速率 |
 | `round_marker`、`frame`、`game_seconds`、`ended` | 回合分组、游戏帧号、游戏内时间、结束标记 |
 | `counters_carried_forward` | `true` 表示结算时沿用同轮上次的有效计数。保留累计值，但不用于计算 DPS 或 HPS，也不作为后续修正帧的计算起点。 |
+| `local_seat` | 可选，已确认时为己方席位号（正整数），用于区分 `player_index` 是否属于己方 |
 | `operators` | 按干员原始键索引的五项累计计数：伤害 `physical`、`arts`、`true_damage`、`elemental`，以及治疗 `healing` |
-| `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：己方每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）和格子高度类型 `height`（0 为地面，1 为高台）。结算时或无法一致确认干员归属和位置时省略 |
+| `instances` | 可选，按 `(player_index, card_uid)` 唯一标识的单实例累计统计数组（含 `key`、`card_uid`、`player_index` 及同口径五项累计计数）。内置只读采集器省略此字段；当独立外置采集器进程（`--collector <exe>`）提供该字段时，干员头顶标签按单实例分别展示复数同名干员与对应席位数据 |
+| `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）、格子高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。结算时或无法一致确认干员归属和位置时省略 |
 | `board.camera` | 可选，含世界坐标 `position` [x, y, z]、Unity 四元数 `rotation` [x, y, z, w] 和以度为单位的垂直视角 `vertical_fov`。独立采集器在确认镜头有效时写入。使用浮窗时镜头通过独立通道实时传输，统计快照和归档中省略此字段。 |
 
-对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。首版不记录领袖榜或队友伤害。未来 Arch 采集器可用自己的实现输出同格式，不要求共享 Windows 读取逻辑。
+对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。内置 Windows/Proton 采集器始终严格只读（仅 `PROCESS_VM_READ`），不记录领袖榜、队友伤害或复数同名干员的单实例伤害（客户端 `2.8.01` 在写入内存 `BattleStats` 时已按 `char_*` 键聚合）。外部采集器可作为独立进程通过 `--collector <exe>`（或采集设置中的可选外置采集器路径）输出 JSONL v5 接入；主程序不加载闭源进程内动态库，也不内置第三方二进制下载器。
 
 ## JSONL v1/v2（macOS 统计）
 

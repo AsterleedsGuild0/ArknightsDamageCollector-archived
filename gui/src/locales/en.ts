@@ -210,6 +210,10 @@ const en = {
     captureDirPlaceholder: 'Collector default',
     captureDirHint:
       'An absolute path; leave empty for the collector default. Under Proton, Linux paths are passed as Z: paths.',
+    collectorPath: 'External collector executable',
+    collectorPathPlaceholder: 'Built-in read-only collector',
+    collectorPathHint:
+      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty for the built-in read-only collector. Takes effect on next Start; third-party collectors run at your own risk.',
     restoreDefaults: 'Restore overlay defaults',
     defaultsSaved: 'Overlay defaults saved',
     unsaved: 'Unsaved changes',
@@ -337,9 +341,11 @@ const en = {
     readSettings: 'Cannot read {path}: {detail}',
     writeSettings: 'Cannot write {path}: {detail}',
     relativeCaptureDir: 'The capture directory must be an absolute path.',
+    relativeCollectorPath: 'The external collector path must be an absolute path.',
     operatorsUrl: 'The custom source URL must start with https://.',
     alreadyRunning: 'The overlay is already running.',
     overlayMissing: 'Cannot start the overlay: {path} was not found.',
+    collectorMissing: 'Cannot start the overlay: external collector {path} was not found.',
     gameNotRunning: 'Cannot start the overlay: Arknights.exe is not running. Start the game first.',
     multipleGames: 'Cannot start the overlay: multiple game clients are running.',
     gameEnvironment: 'Cannot start the overlay: the game process has no {variable}.',

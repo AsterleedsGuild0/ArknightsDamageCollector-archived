@@ -63,20 +63,25 @@ impl Overlay {
         feed: &Feed,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
     ) -> Result<(Self, Input), Error> {
-        let command = command(overlay, settings, operators)?;
+        let (collector, custom_collector) = resolve_collector(overlay, settings)?;
+        let command = command(overlay, settings, custom_collector.as_deref(), operators)?;
         // Nothing ends Wine processes when their GUI dies. Release those single-instance locks
         // before starting; leave processes started elsewhere alone.
         #[cfg(unix)]
         {
             let me = std::process::id();
-            end(&|gui| gui == me || !proton::is_running(gui), None)?;
+            let extra = custom_collector
+                .as_deref()
+                .and_then(|path| path.file_name())
+                .and_then(|name| name.to_str());
+            end(&|gui| gui == me || !proton::is_running(gui), extra, None)?;
         }
-        Self::spawn(id, overlay, command, feed, on_layout)
+        Self::spawn(id, collector, command, feed, on_layout)
     }
 
     fn spawn(
         id: u64,
-        overlay: &Path,
+        collector: PathBuf,
         mut command: Command,
         feed: &Feed,
         on_layout: impl Fn(LayoutReport) + Send + 'static,
@@ -105,7 +110,7 @@ impl Overlay {
                 editing: false,
                 readers,
                 id,
-                collector: overlay.with_file_name(COLLECTOR_EXE),
+                collector,
                 program,
                 args,
                 feed: feed.clone(),
@@ -174,8 +179,10 @@ impl Overlay {
         #[cfg(unix)]
         {
             let me = std::process::id();
+            let extra = self.collector.file_name().and_then(|name| name.to_str());
             end(
                 &|gui| gui == me,
+                extra,
                 status.is_none().then_some(&mut self.child),
             )?;
         }
@@ -211,15 +218,30 @@ impl Overlay {
     }
 }
 
+fn resolve_collector(
+    overlay: &Path,
+    settings: &Settings,
+) -> Result<(PathBuf, Option<PathBuf>), Error> {
+    match settings.collector_path() {
+        Some(custom) if custom.is_file() => Ok((custom.clone(), Some(custom))),
+        Some(custom) => Err(Error::CollectorMissing {
+            path: custom.display().to_string(),
+        }),
+        None => Ok((overlay.with_file_name(COLLECTOR_EXE), None)),
+    }
+}
+
 #[cfg(windows)]
 fn command(
     overlay: &Path,
     settings: &Settings,
+    collector: Option<&Path>,
     operators: Option<&Path>,
 ) -> Result<Command, Error> {
     let mut command = Command::new(overlay);
     command
         .args(settings.overlay_args(
+            collector.map(Into::into),
             settings.output_dir().map(Into::into),
             operators.map(Into::into),
         ))
@@ -421,9 +443,11 @@ mod job {
 fn command(
     overlay: &Path,
     settings: &Settings,
+    collector: Option<&Path>,
     operators: Option<&Path>,
 ) -> Result<Command, Error> {
     let session = proton::Session::find()?;
+    let collector = collector.map(|path| proton::windows_path(path).into());
     let output = settings
         .output_dir()
         .map(|dir| proton::windows_path(&dir).into());
@@ -431,7 +455,7 @@ fn command(
     let mut command = session.command();
     command
         .arg(proton::windows_path(overlay))
-        .args(settings.overlay_args(output, operators))
+        .args(settings.overlay_args(collector, output, operators))
         .args(["--live", "--initial-update"])
         .env(proton::STARTER_VAR, std::process::id().to_string());
     Ok(command)
@@ -440,13 +464,17 @@ fn command(
 /// Ends the overlays and collectors started by a GUI that `accept` takes, given its process ID,
 /// and `child`, Wine's `start.exe`, when given. Returns once all are gone.
 #[cfg(unix)]
-fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> Result<(), Error> {
+fn end(
+    accept: &dyn Fn(u32) -> bool,
+    extra_collector: Option<&str>,
+    mut child: Option<&mut Child>,
+) -> Result<(), Error> {
     use std::{thread::sleep, time::Duration};
     if let Some(child) = child.as_deref_mut() {
         child.kill().map_err(Error::stop)?;
     }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in proton::started_by(accept).map_err(Error::stop)? {
+        for pid in proton::started_by(accept, extra_collector).map_err(Error::stop)? {
             // SAFETY: Signals an overlay or collector started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
@@ -460,7 +488,11 @@ fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> Result<()
                 Some(child) => child.try_wait().map_err(Error::stop)?.is_some(),
                 None => true,
             };
-            if child_gone && proton::started_by(accept).map_err(Error::stop)?.is_empty() {
+            if child_gone
+                && proton::started_by(accept, extra_collector)
+                    .map_err(Error::stop)?
+                    .is_empty()
+            {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -599,16 +631,24 @@ mod proton {
 
     /// Overlays and collectors that a GUI accepted by `accept`, given its process ID, started.
     /// Shared Wine processes this GUI happened to start, such as `wineserver`, are not among them.
-    pub fn started_by(accept: &dyn Fn(u32) -> bool) -> io::Result<Vec<libc::pid_t>> {
+    pub fn started_by(
+        accept: &dyn Fn(u32) -> bool,
+        extra_collector: Option<&str>,
+    ) -> io::Result<Vec<libc::pid_t>> {
         Ok(processes()?
             .into_iter()
             .filter(|(_, path)| {
                 // A process that exits meanwhile, or belongs to another user, has no readable
                 // command line or environment; it is not ours to end.
                 fs::read(path.join("cmdline")).is_ok_and(|cmdline| {
-                    [super::OVERLAY_EXE, super::COLLECTOR_EXE]
-                        .iter()
-                        .any(|program| runs_program(&cmdline, program))
+                    [
+                        Some(super::OVERLAY_EXE),
+                        Some(super::COLLECTOR_EXE),
+                        extra_collector,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|program| runs_program(&cmdline, program))
                 }) && fs::read(path.join("environ"))
                     .is_ok_and(|environ| starter(&environ).is_some_and(accept))
             })
@@ -765,7 +805,7 @@ mod tests {
             .env("ADC_FRAME", r#"live {"phase":"live","revision":1,"total":1020,"groupState":"active","round":1,"rows":[]}"#)
             .env("ADC_CODE", code.to_string())
             .env("ADC_DETAIL", detail);
-        Overlay::spawn(id, Path::new(OVERLAY_EXE), command, feed, |_| {}).unwrap()
+        Overlay::spawn(id, PathBuf::from(COLLECTOR_EXE), command, feed, |_| {}).unwrap()
     }
 
     fn subscribe(feed: &Feed) -> Receiver<Value> {
@@ -859,5 +899,37 @@ mod tests {
         assert_eq!(final_frame["phase"], "error");
         assert_eq!(final_frame["diagnostic"], "stopForced");
         assert!(final_frame["detail"].is_null());
+    }
+
+    #[test]
+    fn resolve_collector_uses_sibling_default_or_validates_custom_file() {
+        let dir = std::env::temp_dir().join(format!("adc-launcher-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let overlay = dir.join(OVERLAY_EXE);
+        let default = resolve_collector(&overlay, &Settings::default()).unwrap();
+        assert_eq!(default, (dir.join(COLLECTOR_EXE), None));
+
+        let missing = dir.join("missing-collector.exe");
+        let missing_settings = Settings {
+            collector_path: missing.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        assert!(matches!(
+            resolve_collector(&overlay, &missing_settings),
+            Err(Error::CollectorMissing { .. })
+        ));
+
+        let custom = dir.join("external-collector.exe");
+        std::fs::write(&custom, b"stub").unwrap();
+        let custom_settings = Settings {
+            collector_path: custom.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            resolve_collector(&overlay, &custom_settings).unwrap(),
+            (custom.clone(), Some(custom))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

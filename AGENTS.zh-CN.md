@@ -34,11 +34,12 @@
 |`open_read_handle` 阶段的原始 Win32 错误 `5`|唯一的 UAC 触发条件：当前进程必须未提权且 UAC 策略允许；否则报错退出|
 |其他错误，包括取消 UAC（`1223`）|致命：`run()` 返回错误，进程以退出码 1 结束|
 
-JSONL v4 规则（见 `src/record.rs`、`README.zh-CN.md`）：
+JSONL v5 规则（见 `src/record.rs`、`README.zh-CN.md`）：
 
-- 每行是一份累计快照（`schema_version: 4`），不是增量。按 `(capture_id, stream_id, round_marker)` 分组，从最后一行取各干员的伤害和 `healing`。不要把各帧相加，也不要把治疗量计入伤害。
+- 每行是一份累计快照（`schema_version: 5`），不是增量。按 `(capture_id, stream_id, round_marker)` 分组，从最后一行取各干员的伤害和 `healing`。不要把各帧相加，也不要把治疗量计入伤害。
+- 可选的 `local_seat` 记录已确认的己方席位号（`> 0`）。可选的 `instances` 保存按 `(player_index, card_uid)` 唯一标识的单实例累计统计（含 `key`、`card_uid`、`player_index` 与五项累计计数）；内置只读采集器省略此字段，空结算帧沿用计数时与 `operators` 一并沿用。
 - 可选的 `board.camera` 保存独立采集时通过校验的 `CameraPose`。浮窗改用 `camera_link`。镜头移动不产生统计消息、序号间隔或归档记录。
-- 可选的帧级字段 `board` 含 `level`（关卡路径）、`width`、`height`（地图宽、高的格数）及 `units`。每个干员条目含 `key`、从左数的 `col`、从上数的 `row` 和地块高度类型 `height`（0 为地面，1 为高台）。结算时或棋盘未能一致读取时省略 `board`。
+- 可选的帧级字段 `board` 含 `level`（关卡路径）、`width`、`height`（地图宽、高的格数）及 `units`。每个干员条目含 `key`、从左数的 `col`、从上数的 `row`、地块高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。结算时或棋盘未能一致读取时省略 `board`。
 - `sequence` 是流内的采样顺序，包含只有状态的采样。连续重复的相同战斗帧只算一次观测。`round_marker` 按数据中心、席位、游戏回合和战斗类型分组。对局身份变化、重启、时钟回退或战斗中计数重置时新开分组；结算修正不换组。
 - 未从已观察到的空表开始连续采集己方数据时，非空表标记为 `estimated`。表指针缺失不算清空。结算沿用计数时保留原有标记。
 - `counters_carried_forward: true` 表示结束帧出现时计数表已消失，其计数沿用同一轮的最后一帧。之后如果出现非空的结算帧，会作为修正记录下来。
@@ -141,12 +142,12 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 |`src/worker.rs`、`src/sampling.rs`|`Message`、分类、提权 `serve` 循环、独立读取线程、定时与有界传输|
 |`src/camera_link.rs`|通过会话内私有共享内存传输最新镜头。仅在管道认证后将随机令牌传给提权进程。投影前匹配流、分组和布阵，不能用匹配键代替归属校验。|
 |`src/uac.rs`|提权检测、`runas` 启动、命名管道和就绪事件、握手、消息分帧|
-|`src/record.rs`|`Frame`/`OperatorDamage`、含 `UnitTile` 条目和 `CameraPose` 的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v4 的 `Entry`|
-|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v4 字段表；两份内容保持一致|
+|`src/record.rs`|`Frame`/`OperatorDamage`/`OperatorInstance`、含 `UnitTile` 条目和 `CameraPose` 的可选 `Board`、`RoundHistory`、`Recorder`、JSONL v5 的 `Entry`|
+|`README.md`、`README.zh-CN.md`|用户文档（英文、简体中文）：用法、UAC 行为、组件及 JSONL v5 字段表；两份内容保持一致|
 |`LICENSE`、`THIRD-PARTY-NOTICES.txt`|项目采用 GPL-3.0-or-later（各 `Cargo.toml` 和 `gui/package.json` 的 `license`）。声明文件列出移植或随包分发的第三方内容（镜头模型、MAA 名称表；macOS 应用另见 `macos/THIRD-PARTY-NOTICES.txt`）。两个发布脚本都运行 `scripts/third-party-licenses.js <output> <target>=<packages>...` 生成 `THIRD-PARTY-LICENSES.txt`：各程序在其目标平台上链接的 crate（取自 `cargo metadata --filter-platform` 的普通依赖，不含过程宏和构建脚本）以及前端 `dependencies` 及其全部依赖的许可证；某个依赖既没有许可名称也没有许可文件时脚本失败；包内不带许可文件的依赖（少数 crate，如 `webview2-com`）会连同许可名称、仓库和发布时的修订号单独列出，并注明未收录其许可文本。许可文件从包内任意位置收集，因为有的只适用于包的一部分；`gui/tests/licenses.test.js`（由 `bun test tests` 运行；它让 Cargo 离线解析本机目标，因此需要本机构建 GUI 时已下载的 crate，或先运行 `cargo fetch --locked`）检查其中一个位于 crate 根目录之下的文件。`dist-linux.sh` 另把 llvm-mingw 的许可证放为 `LLVM-MINGW-LICENSE.txt`。两个发布脚本都把这两个文件和 `MAA-OPERATORS-LICENSE.txt` 一起放进发行包；移植或随包分发新内容时要补充条目|
 |`AGENTS.md`、`AGENTS.zh-CN.md`|本指南的英文版和简体中文版；两份内容保持一致|
 |`Cargo.toml`、`Cargo.lock`|workspace 成员、最低工具链版本、采集器依赖和 `windows-sys` 特性列表，以及 `static_vcruntime` 的 `[patch.crates-io]` 来源（其 3.0.0 发布包在 Windows 上无法解包）；整个 workspace 共用一个已提交的锁文件|
-|`overlay/win32/src/capture.rs`|只读取 JSONL v4。分开记录伤害和 `healing`，仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或更早的一个基准样本。同一游戏时间的镜头变化替换最新样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
+|`overlay/win32/src/capture.rs`|只读取 JSONL v5。分开记录伤害和 `healing`（以及可选按 `(player_index, card_uid)` 键控的 `instances` 供 `head_targets` 逐实例匹配），仅在 `Phase::Capturing` 阶段提供由 `board` 解析的 `Placement`。曲线图保留 605 秒游戏时间的样本；若有更早的样本，还保留位于截止点或更早的一个基准样本。同一游戏时间的镜头变化替换最新样本。DPS/HPS 选取至少 5 秒前的最近样本，否则用最早样本；跨度不足 1 秒不计算|
 |`overlay/win32/src/config.rs`、`options.rs`|组件配置：`--config <file>` 读取的就是 GUI 保存为 `overlay` 的 camelCase JSON 对象。部分配置与默认值合并后再限制取值范围。`meter`（伤害统计）、`status`（状态行）和 `curve`（曲线图）的位置按游戏客户区内的可用范围取比例；`heads`（干员标签）跟随地块，没有独立位置。各组件均有缩放、不透明度、背景和文字样式|
 |`overlay/win32/src/view.rs`|纯布局：用绘制指令 `Op` 组成组件的 `Picture`，由 `Measure` 提供文字宽度。开启 `smooth`（默认开启）时，曲线图的每条线是经过各游戏时间分桶平均值的 Steffen 单调三次曲线，桶宽约 8 像素（秒数取 2 的幂，并按游戏时钟对齐，滚动时曲线不会抖动），首尾仍是精确的采样点，不会越过数据范围。`gui/src/linePath.ts` 用同样的方法画 GUI 的趋势线：可悬停的趋势图经过每个点，迷你图经过分桶平均值。`view::head` 将每个选中的指标排成一行：伤害和占比的名称取自 `text.rs`，DPS 和 HPS 在两种语言中都保留缩写。名称排在一列，下一列的数值左对齐，整个标签在干员头顶居中显示。可在任意平台构建和测试|
 |`overlay/win32/src/paint.rs`|GDI 在背景色上不透明绘制。只有颜色与背景色完全相同的像素采用背景 alpha，再将组件不透明度计入每个预乘像素。Wine 配合 xwayland-satellite 会把 alpha 为 0 的像素画成黑色，因此 alpha 最低为 1。在 Windows 上，被遮挡的像素在预乘后清零|

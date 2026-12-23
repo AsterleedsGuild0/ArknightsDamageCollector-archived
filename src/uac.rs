@@ -902,7 +902,9 @@ mod tests {
             game_seconds: 3.0,
             ended: true,
             estimated: true,
+            local_seat: Some(3),
             operators: Default::default(),
+            instances: Vec::new(),
             board: None,
         };
         send(&Message::Frame(frame.clone()))?;

@@ -76,7 +76,7 @@ pub(super) struct Engagement {
     center: u64,
     round: u32,
     kind: Kind,
-    seat: u32,
+    pub(super) seat: u32,
 }
 
 impl Engagement {
@@ -415,7 +415,7 @@ impl<M: Memory> Reader<'_, M> {
         slots: &[u8],
         held: &mut Vec<Record>,
         sources: &mut Vec<Record>,
-        mut place: impl FnMut(&[u8; UNIT_FIELDS], &mut Vec<Record>) -> io::Result<()>,
+        mut place: impl FnMut(&[u8; UNIT_FIELDS], u32, u32, &mut Vec<Record>) -> io::Result<()>,
     ) -> io::Result<()> {
         let center = local.id.center;
         let indexer = self.child(center, INDEXER, "AutoChessDataIndexer", DATA)?;
@@ -447,7 +447,7 @@ impl<M: Memory> Reader<'_, M> {
             {
                 continue;
             }
-            place(&unit_fields, held)?;
+            place(&unit_fields, card, local.id.seat, held)?;
             held.extend(
                 CARD_BINDING.map(|(offset, len)| Record::field(chess, &card_fields, offset, len)),
             );
