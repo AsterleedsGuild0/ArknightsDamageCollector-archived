@@ -118,7 +118,7 @@ bash scripts/dist-macos.sh
 | `counters_carried_forward` | `true` 表示结算时沿用同轮上次的有效计数。保留累计值，但不用于计算 DPS 或 HPS，也不作为后续修正帧的计算起点。 |
 | `local_seat` | 可选，已确认时为己方席位号（正整数），用于区分 `player_index` 是否属于己方 |
 | `operators` | 己方按干员原始键索引的五项累计计数：伤害 `physical`、`arts`、`true_damage`、`elemental`，以及治疗 `healing`。不会为空：没有己方计数时，即使 `instances` 已有其他席位的数据，采集器也不写入该行；结算时若只有己方计数表消失，则沿用上次的计数，并保留较新的 `instances`。 |
-| `instances` | 可选，按 `(player_index, card_uid)` 唯一标识的单实例累计统计数组（含 `key`、`card_uid`、`player_index` 及同口径五项累计计数）。内置只读采集器省略此字段；当独立外置采集器进程（`--collector <exe>`）提供该字段时，干员头顶标签按单实例分别展示复数同名干员与对应席位数据。数组非空时，未列入其中的已部署干员不显示标签；要显示为 0，需明确写入零值 |
+| `instances` | 可选，按 `(player_index, card_uid)` 唯一标识的单实例累计统计数组（含 `key`、`card_uid`、`player_index` 及同口径五项累计计数）。内置只读采集器省略此字段；当独立外置采集器进程（`--collector <exe>`）提供该字段时，干员头顶标签按单实例分别展示复数同名干员与对应席位数据。数组非空时，`board.units` 中同时带有 `player_index` 和 `card_uid` 但没有对应记录的条目不显示标签；要显示为 0，需明确写入零值。缺少其中任一字段的己方条目则显示该干员的合计数据 |
 | `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）、格子高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。外置采集器可以列入其他席位的干员并标明 `player_index`；只有席位等于 `local_seat` 或未标明席位的条目算作己方。结算时或无法一致确认干员归属和位置时省略 |
 | `board.camera` | 可选，含世界坐标 `position` [x, y, z]、Unity 四元数 `rotation` [x, y, z, w] 和以度为单位的垂直视角 `vertical_fov`。独立采集器在确认镜头有效时写入。使用浮窗时，内置采集器通过独立通道实时传输镜头，统计快照和归档中省略此字段。外置采集器应在每帧中写入：两种来源都没有镜头时，干员标签保持隐藏。 |
 
