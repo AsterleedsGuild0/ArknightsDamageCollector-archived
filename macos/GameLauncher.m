@@ -36,7 +36,7 @@ static BOOL verifySharedResources(NSBundle *app) {
     close(fd);
     if (readBytes != 1) return NO;
     // Request a write-capable descriptor without writing or truncating anything.
-    // Refuse to run if the sandbox would let this copy modify the source file.
+    // Verify that the sandbox denies write access to the source file.
     fd = open(source.fileSystemRepresentation, O_WRONLY | O_NOFOLLOW);
     int writeError = errno;
     if (fd >= 0) {

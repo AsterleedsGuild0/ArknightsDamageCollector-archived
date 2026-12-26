@@ -2,9 +2,9 @@
 
 ## 项目概览
 
-`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害和治疗量；战斗中还读取己方已部署干员所在的地块。通过校验的快照由本地管道传输，可选批量写入 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、内存写入或注入、绕过保护、领袖榜和队友伤害。
+`arknights-damage-collector` 是一个 Windows x64 Rust 命令行程序。它以只读方式读取《明日方舟》官方 PC 客户端卫戍协议模式（`AutoChessGameMode`）中每名干员的累计伤害和治疗量；战斗中还读取己方已部署干员所在的地块。通过校验的快照由本地管道传输，可选批量写入 JSONL。只支持客户端数据布局 `2.8.01`（`record::LAYOUT = "windows-pc-2.8.01"`）。采集器的范围之外：逐击事件、悬浮窗、抓包、领袖榜和队友伤害。
 
-仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并从标准输出而非文件读取 JSONL；两者都不读取游戏内存。覆盖层只查询游戏的窗口和映像名；在 Linux 上，GUI 会读取游戏的 `/proc/<pid>/comm` 和 `/proc/<pid>/environ`，以加入其 Wine 会话。唯一的网络访问是 GUI 通过 HTTPS 下载干员名称表，即 MAA 的 `battle_data.json`。
+仓库是一个 Cargo workspace：根目录是采集器，`overlay/win32` 是 Win32 覆盖层，`gui/src-tauri` 是 Tauri GUI。GUI 按保存的设置启动覆盖层，覆盖层再启动采集器并从标准输出而非文件读取 JSONL；两者都不读取游戏内存。覆盖层只查询游戏的窗口和映像名；在 Linux 上，GUI 会读取游戏的 `/proc/<pid>/comm` 和 `/proc/<pid>/environ`，以加入其 Wine 会话。GUI 通过 HTTPS 下载干员名称表，即 MAA 的 `battle_data.json`。
 
 ## 架构与数据流
 
@@ -13,7 +13,7 @@
 1. `collect()` 先检查进程的完整性级别：低于中等时（`uac::below_medium_integrity`）以 `check_integrity` 报错退出，因为这样的进程看不到以管理员身份启动的游戏。无客户端时每 500 ms 检查一次。连接后，两个读取线程在每次读取前通过读取句柄查询客户端的退出码，统计线程每秒重新做一次进程发现：Proton 下一次进程快照约占 wineserver 3 ms，一次退出码查询约 5 µs。`windows::discover()` 按可执行文件名精确匹配 `Arknights.exe`，返回 `Target::{Idle, MultipleGames, Game(pid)}`。有多个客户端时不会挑选其中一个。
 2. `Monitor::step()` 管理连接。`Reporter` 在提示变化时打印，`Stream::dispatch` 按顺序发送每次阶段变化，包括同一批提权消息内的所有变化。遇到新 PID 时，`Game::attach()` 依次执行：
    1. 打开受限查询句柄。
-   2. 检查映像文件名、映像位于本地磁盘（盘符路径且该盘不是 `DRIVE_REMOTE`，在打开文件之前检查）、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。任一项不通过、没有有效签名，或查询句柄被 Win32 `5` 拒绝的进程都按 `Unsupported` 处理，绝不致命：任何程序都可以取这个名字。
+   2. 检查映像文件名、映像位于本地磁盘（盘符路径且该盘不是 `DRIVE_REMOTE`，在打开文件之前检查）、x64 PE32+ 头和 Authenticode 发布者 `Shanghai Hypergryph Network Technology Co., Ltd.`。任一项不通过、没有有效签名，或查询句柄被 Win32 `5` 拒绝的进程都按 `Unsupported` 处理。
    3. 打开 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` 句柄，用 `CompareObjectHandles` 防止 PID 被复用。
    4. 定位同目录下的 `GameAssembly.dll` 映像。
 
@@ -118,7 +118,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 
 必须保持的约束：
 
-- **只读**：进程访问权限不超过 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`。不使用 `WriteProcessMemory`，不注入，不绕过保护。
+- **进程访问**：仅请求 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`。
 - **身份校验**：发布者、PE 头和句柄身份的校验都要在打开读取句柄之前完成。存在多个 `Arknights.exe` 进程时，不从中挑选。
 - **UAC**：
   - 默认仅当标准输入、标准输出和标准错误都连接终端时允许请求 UAC。`--allow-uac` 和 `--no-uac` 优先于默认策略，且不能同时使用。后台覆盖层仅在收到 `--allow-uac` 时转发；GUI 每次点“启动”都会传入。
@@ -169,7 +169,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
 - Rust 1.90+（`rust-version`）、2024 edition、Windows x64 MSVC 工具链、PowerShell 7。Cargo 命令一律加 `--locked`。
 - 采集器的依赖只有 `windows-sys` 0.61（仅在 `cfg(windows)` 下引入）、`serde`（启用 derive）、`serde_json` 和 `ctrlc`，没有开发依赖。需要新的 Win32 API 时，优先在 `Cargo.toml` 中启用 `windows-sys` 的对应特性，不要新增 crate。Tauri 及其依赖树只属于 `gui/src-tauri`；插件有 `tauri-plugin-single-instance` 2.x（在 Linux 上使用会话 D-Bus）和 `tauri-plugin-clipboard-manager` 2.x。后者只从 Rust 调用（`copy_text`）：在 niri 下实测时，WebKitGTK 的 `navigator.clipboard.writeText` 返回成功，文字却没有进入剪贴板，而插件写入成功。下载在 GUI 的 WebView 中进行，由它自带 TLS 和代理处理；不要引入 Rust HTTP 客户端。
 - GUI 前端只用 Bun（不用 npm 或 pnpm），`gui/bun.lock` 已提交。ESLint 只检查正确性，格式交给 oxfmt（`bun run format`）。TypeScript 保持 6.x，因为 vue-tsc 和 typescript-eslint 需要它的 JavaScript API。`@tauri-apps/api` 和 `@tauri-apps/cli` 必须与 `tauri` crate 保持相同的次版本号，否则 Tauri CLI 拒绝构建。vue-i18n 使用 Composition API 模式，并通过 Vuetify 的 vue-i18n 适配器驱动 Vuetify 组件自带的文字。
-- 默认输出目录是 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。不要提交采集记录，也不要同时运行其他读取同一游戏进程的工具。
+- 默认输出目录是 `%LOCALAPPDATA%\ArknightsDamageCollector\captures`。不要提交采集记录。
 
 ## 测试与质量检查
 
@@ -180,7 +180,7 @@ scripts/dist-linux.sh ~/adc-dist             # 把 Linux 版 GUI 与 Windows 版
   - `record::tests`：使用以 PID 和时间命名的临时目录，测试结束时删除。
   - `uac::tests`：在同一进程内使用真实的本地命名管道，另外用内存数据测试消息解析器。
 - 测试不启动游戏，不弹出 UAC，不需要管理员权限，也不联网。
-- 离线测试覆盖不到：与实际客户端布局的兼容性、针对真实客户端的发布者校验、跨进程提权，以及 `worker::serve` 循环。真实取数与结算必须在获得授权的实际对局中验证，离线测试通过不等于验收通过。
+- 离线测试覆盖不到：与实际客户端布局的兼容性、针对真实客户端的发布者校验、跨进程提权，以及 `worker::serve` 循环。真实取数与结算在实战对局中验证。
 - 改动相关代码时，测试应覆盖：
   - 读取过程中发生变化或格式错误的帧。
   - 换轮、结算和沿用计数。

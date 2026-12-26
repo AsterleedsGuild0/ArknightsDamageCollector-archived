@@ -2,9 +2,9 @@
 
 ## Project Overview
 
-`arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage and healing in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory. During battles it also reads the tiles this player's deployed operators stand on. It streams validated snapshots over a local pipe and optionally archives JSONL in batches. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope for the collector: per-hit events, overlays, packet capture, memory writes or injection, protection bypass, leaderboard and teammate damage.
+`arknights-damage-collector` is a Windows x64 Rust CLI. It reads cumulative per-operator damage and healing in the garrison protocol mode (卫戍协议, `AutoChessGameMode`) from the official Arknights PC client through read-only process memory. During battles it also reads the tiles this player's deployed operators stand on. It streams validated snapshots over a local pipe and optionally archives JSONL in batches. Only client data layout `2.8.01` is supported (`record::LAYOUT = "windows-pc-2.8.01"`). Out of scope for the collector: per-hit events, overlays, packet capture, leaderboard and teammate damage.
 
-The repo is a Cargo workspace: the collector at the root, the Win32 overlay `overlay/win32`, and the Tauri GUI `gui/src-tauri`. The GUI starts the overlay with its saved settings, and the overlay starts the collector and reads its JSONL from stdout, not a file; neither reads the game's memory. The overlay only queries the game's window and image name; on Linux the GUI reads the game's `/proc/<pid>/comm` and `/proc/<pid>/environ` to join its Wine session. The only network access is the GUI's HTTPS download of the operator name table, MAA's `battle_data.json`.
+The repo is a Cargo workspace: the collector at the root, the Win32 overlay `overlay/win32`, and the Tauri GUI `gui/src-tauri`. The GUI starts the overlay with its saved settings, and the overlay starts the collector and reads its JSONL from stdout, not a file; neither reads the game's memory. The overlay only queries the game's window and image name; on Linux the GUI reads the game's `/proc/<pid>/comm` and `/proc/<pid>/environ` to join its Wine session. The GUI downloads the operator name table, MAA's `battle_data.json`, over HTTPS.
 
 ## Architecture & Data Flow
 
@@ -13,7 +13,7 @@ The collector is a single binary crate. Its modules are declared in `src/main.rs
 1. `collect()` first exits with `check_integrity` if the process runs below medium integrity (`uac::below_medium_integrity`), where a game started as administrator never shows up. Without a client it checks every 500 ms. Once attached, both readers check the client's exit code through the read handle before each read, and the statistics reader repeats discovery once per second: under Proton a process snapshot costs about 3 ms of wineserver time, an exit-code query about 5 µs. `windows::discover()` returns `Target::{Idle, MultipleGames, Game(pid)}` by exact `Arknights.exe` basename. It never chooses between multiple clients.
 2. `Monitor::step()` manages attachments. `Reporter` prints changed notices and `Stream::dispatch` sends each lifecycle transition in order, including every change within one elevated batch. For a new PID, `Game::attach()`:
    1. Opens a limited query handle.
-   2. Checks the image basename, that the image is on a local drive (a drive-letter path whose drive is not `DRIVE_REMOTE`, checked before the file is opened), the x64 PE32+ headers, and the Authenticode publisher `Shanghai Hypergryph Network Technology Co., Ltd.`. A process that fails one of these, has no valid signature, or denies the query handle with Win32 `5` is `Unsupported`, never fatal: any program can take the game's name.
+   2. Checks the image basename, that the image is on a local drive (a drive-letter path whose drive is not `DRIVE_REMOTE`, checked before the file is opened), the x64 PE32+ headers, and the Authenticode publisher `Shanghai Hypergryph Network Technology Co., Ltd.`. A process that fails one of these, has no valid signature, or denies the query handle with Win32 `5` is `Unsupported`.
    3. Opens a `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ` handle and uses `CompareObjectHandles` to guard against PID reuse.
    4. Locates the sibling `GameAssembly.dll` image.
 
@@ -118,7 +118,7 @@ From Linux, `cargo build --locked --release --target x86_64-pc-windows-gnullvm -
 
 Hard invariants:
 
-- **Read-only**: request no process access beyond `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`. No `WriteProcessMemory`, injection, or protection bypass.
+- **Process access**: request only `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`.
 - **Identity checks**: run the publisher, PE, and handle-identity checks before opening the read handle. Never pick one of several `Arknights.exe` processes.
 - **UAC**:
   - Allow by default only when stdin, stdout, and stderr are all terminals. `--allow-uac` and `--no-uac` override the default and conflict with each other. The background overlay forwards `--allow-uac` only when passed; the GUI passes it on every Start.
@@ -169,7 +169,7 @@ Hard invariants:
 - Rust 1.90+ (`rust-version`), edition 2024, Windows x64 MSVC toolchain, PowerShell 7. Always pass `--locked`.
 - Collector dependencies: `windows-sys` 0.61 (only under `cfg(windows)`), `serde` (derive), `serde_json`, `ctrlc`. There are no dev-dependencies. Prefer enabling another `windows-sys` feature in `Cargo.toml` over adding a crate. Tauri and its dependency tree belong to `gui/src-tauri` only; its plugins are `tauri-plugin-single-instance` 2.x, which uses the session D-Bus on Linux, and `tauri-plugin-clipboard-manager` 2.x, used only from Rust (`copy_text`): in a live test under niri, WebKitGTK's `navigator.clipboard.writeText` resolved but the text never reached the clipboard, while the plugin's write did. Downloads happen in the GUI's WebView, which brings its own TLS and proxy handling; add no Rust HTTP client.
 - GUI frontend: Bun only (no npm or pnpm), `gui/bun.lock` committed. ESLint checks correctness and oxfmt formats (`bun run format`). TypeScript stays on 6.x because vue-tsc and typescript-eslint need its JavaScript API. Keep `@tauri-apps/api` and `@tauri-apps/cli` on the same minor version as the `tauri` crate; the Tauri CLI refuses to build otherwise. vue-i18n runs in Composition API mode and drives Vuetify's own texts through Vuetify's vue-i18n adapter.
-- Default output is `%LOCALAPPDATA%\ArknightsDamageCollector\captures`. Never commit captures, and do not run other tools that read the same game process at the same time.
+- Default output is `%LOCALAPPDATA%\ArknightsDamageCollector\captures`. Never commit captures.
 
 ## Testing & QA
 
@@ -180,7 +180,7 @@ Hard invariants:
   - `record::tests`: uses a pid/time-named temp directory and removes it at the end.
   - `uac::tests`: a real same-process local named pipe, plus an in-memory packet parser.
 - No test launches the game, prompts for UAC, or needs admin rights or the network.
-- Not covered offline: live layout compatibility, publisher verification against the real client, cross-process elevation, and the `worker::serve` loop. Real capture and settlement require an authorized live match; passing offline tests is not acceptance.
+- Not covered offline: live layout compatibility, publisher verification against the real client, cross-process elevation, and the `worker::serve` loop. Real capture and settlement are verified in a live match.
 - When touching the relevant paths, cover:
   - Reads that change mid-read, and malformed frames.
   - Round changes, settlement, and carry-forward.

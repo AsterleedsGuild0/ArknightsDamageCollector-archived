@@ -1,6 +1,5 @@
 // Bounded macOS process identity, image discovery and read helpers.
-// Prefer a read port. A task_for_pid port can control a process, but callers
-// only use mach_vm_read_overwrite. No suspension, writes or elevation.
+// Reads use mach_vm_read_overwrite on a read port.
 #include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>

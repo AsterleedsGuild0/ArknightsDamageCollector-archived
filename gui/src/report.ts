@@ -23,8 +23,8 @@ export function exitDiagnostic(exit: OverlayExit) {
 /**
  * What "Copy troubleshooting info" puts on the clipboard, in the current language: the facts of
  * the overlay's exit, with the program and each argument listed as data rather than as a command
- * to run, and the request for a local agent, which investigates read-only and, when the cause
- * stays unclear, drafts an issue without personal paths.
+ * to run, and the request for a local agent, which investigates and, when the cause stays
+ * unclear, drafts an issue without personal paths.
  */
 export function reportText(exit: OverlayExit): string {
   const { t } = i18n.global;
