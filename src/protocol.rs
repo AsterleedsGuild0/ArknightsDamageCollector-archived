@@ -2,7 +2,7 @@
 //! share a sequence number. A subsequent interruption can occur within the same poll.
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 /// Game time, not wall time: tolerate accelerated play but not long unobserved intervals.
 pub const MAX_SAMPLE_GAP_SECONDS: f64 = 3.0;
 pub const EVENT_PREFIX: &str = "adc-state ";
@@ -59,6 +59,8 @@ pub struct CameraKey {
     pub board: u64,
 }
 
+/// `units` are the local player's, in board order. A board can also list other seats' operators,
+/// which do not identify this player's formation.
 pub fn board_key<'a>(
     level: &str,
     width: u32,

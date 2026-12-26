@@ -64,7 +64,7 @@ export const useSettingsStore = defineStore('settings', () => {
   // A field error belongs to the exact value submitted, even if the user
   // edits it before the reply. Keep unrelated write failures separately.
   const rejected = shallowRef<{
-    field: 'outputDir' | 'operatorsUrl';
+    field: 'outputDir' | 'collectorPath' | 'operatorsUrl';
     value: string;
     cause: unknown;
   } | null>(null);
@@ -74,7 +74,7 @@ export const useSettingsStore = defineStore('settings', () => {
     const { field, value } = issue;
     // Position resets and language changes submit saved values, not the draft.
     if (draft.value?.[field] !== value && saved.value?.[field] !== value) return null;
-    return field === 'outputDir' ? 'capture' : 'operators';
+    return field === 'operatorsUrl' ? 'operators' : 'capture';
   });
   // A write using saved settings can fail or miss the running overlay
   // while an unrelated field in the draft still needs correction.
@@ -246,8 +246,18 @@ export const useSettingsStore = defineStore('settings', () => {
       return result;
     } catch (cause) {
       const kind = cause && typeof cause === 'object' && 'kind' in cause ? cause.kind : null;
-      if (sent && (kind === 'relativeCaptureDir' || kind === 'operatorsUrl')) {
-        const field = kind === 'relativeCaptureDir' ? 'outputDir' : 'operatorsUrl';
+      if (
+        sent &&
+        (kind === 'relativeCaptureDir' ||
+          kind === 'relativeCollectorPath' ||
+          kind === 'operatorsUrl')
+      ) {
+        const field =
+          kind === 'relativeCaptureDir'
+            ? 'outputDir'
+            : kind === 'relativeCollectorPath'
+              ? 'collectorPath'
+              : 'operatorsUrl';
         rejected.value = { field, value: sent[field], cause };
         return false;
       }

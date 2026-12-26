@@ -99,7 +99,7 @@ To build and verify the macOS DMG locally on Apple Silicon:
 bash scripts/dist-macos.sh
 ```
 
-## JSONL v4 (Windows and Linux/Proton)
+## JSONL v5 (Windows and Linux/Proton)
 
 Each line is a cumulative snapshot, not a damage event. Group by `capture_id`, `stream_id` and `round_marker`. A new client attachment gets a new stream ID. The marker is not the HUD round: ordinary combat and joint defense in one HUD round are separate, as are restarts, backward clocks and resets of the live counter table.
 
@@ -111,20 +111,22 @@ In ordinary combat the local completion flag can end your battle before other pl
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | `4`; v3 lacked `board.camera`, v2 also lacked `sequence` and `estimated`, v1 also lacked `healing` and `board` |
+| `schema_version` | `5`; v4 lacked `local_seat`, `instances`, and `board.units` identity fields (`card_uid`, `player_index`); v3 also lacked `board.camera`, v2 also lacked `sequence` and `estimated`, v1 also lacked `healing` and `board` |
 | `source_layout` | Layout identifier used by the collector; not a portable process address |
 | `capture_id`, `stream_id` | ID of this capture session and of this client connection |
 | `sequence` | Increasing observation number within the stream, shared with overlay status events. A view switch detected after reading counters gets its own number. Do not calculate rates across gaps. |
 | `estimated` | `true` if ownership of the cumulative counters is uncertain; applies to damage, healing and derived rates |
 | `round_marker`, `frame`, `game_seconds`, `ended` | Round grouping, game frame number, in-game time, end flag |
 | `counters_carried_forward` | `true` when settlement reuses the last valid counters from the same round. Keep these totals, but do not use them to calculate DPS or HPS, even as a baseline for a later correction. |
-| `operators` | Five cumulative counters, keyed by the operator's raw key: the damage `physical`, `arts`, `true_damage` and `elemental`, and `healing` |
-| `board` | During battles: `level` (the game's level path), `width` and `height` of the map in tiles, and `units`, one entry per deployed operator of this player with its `key`, `col` (from the left), `row` (from the top) and tile `height` type (0 ground, 1 high ground). Absent at settlement or when deployment could not be verified consistently |
-| `board.camera` | Optional world-space `position` [x, y, z], Unity quaternion `rotation` [x, y, z, w] and `vertical_fov` in degrees. The standalone collector includes this when verified. Overlay sessions use a separate live camera channel and omit this field from statistics and archives. |
+| `local_seat` | Optional positive seat index of the local player when verified, used to distinguish local `player_index` entries from other players |
+| `operators` | The local player's five cumulative counters, keyed by the operator's raw key: the damage `physical`, `arts`, `true_damage` and `elemental`, and `healing`. Never empty: a collector writes no line while it has no local counters, even if `instances` has rows for other seats. When only the local table is gone at settlement, it carries the last one forward next to the newer `instances`. |
+| `instances` | Optional array of per-instance cumulative records (`key`, `card_uid`, `player_index`, plus the same five cumulative counters), uniquely keyed by `(player_index, card_uid)`. Omitted by the built-in read-only collector; when supplied by an external collector process (`--collector <exe>`), operator labels resolve duplicate copies and seats per instance. If the array is nonempty, a `board.units` entry with both `player_index` and `card_uid` but no matching record has no label; send explicit zeros to show it as 0. An entry of yours that lacks either field shows the operator's combined figures instead |
+| `board` | During battles: `level` (the game's level path), `width` and `height` of the map in tiles, and `units`, one entry per deployed operator with its `key`, `col` (from the left), `row` (from the top), tile `height` type (0 ground, 1 high ground), and optional `card_uid` and `player_index`. An external collector can include other seats' operators with their `player_index`; only entries whose seat equals `local_seat`, or without one, count as yours. Absent at settlement or when deployment could not be verified consistently |
+| `board.camera` | Optional world-space `position` [x, y, z], Unity quaternion `rotation` [x, y, z, w] and `vertical_fov` in degrees. The standalone collector includes this when verified. In overlay sessions the built-in collector uses a separate live camera channel and omits this field from statistics and archives. An external collector should include it in each frame: without a camera from either source, operator labels stay hidden. |
 
 For a given round, take the total damage from the last snapshot; do not sum cumulative values across frames. If the counter table disappears during settlement, the end frame reuses the last valid counters of the same round and flags where they came from. If the game later provides a settlement correction, the correction is recorded. Missing data, insufficient permissions, and structure mismatches never produce zero values.
 
-The first version does not record the leaderboard or teammate damage. A future collector for Arch Linux may write the same format with its own implementation; it does not have to share the Windows reading code.
+The built-in Windows/Proton collector remains strictly read-only (`PROCESS_VM_READ`) and does not record the leaderboard, teammate damage or per-copy counters (client `2.8.01` aggregates `BattleStats` by `char_*` key before storing it in memory). External collectors may run as separate processes via `--collector <exe>` (or the optional external collector path in Capture settings) and emit JSONL v5; the main application never loads closed-source plugins in-process or downloads third-party executables.
 
 ## JSONL v1/v2 (macOS metrics)
 

@@ -19,7 +19,6 @@ use crate::{
 };
 use std::{
     cell::Cell,
-    collections::HashMap,
     env, fs,
     io::{self, Write},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -865,6 +864,7 @@ impl App {
                 .and_then(|(key, placement)| {
                     Camera::battle(
                         placement,
+                        board.local_seat(),
                         self.camera_link.latest(*key),
                         client.right - client.left,
                         client.bottom - client.top,
@@ -1031,34 +1031,21 @@ impl Scene<'_> {
         Some(picture)
     }
 
-    /// Labels for this player's deployed operators that have figures this round, with the
-    /// tiles they stand on.
+    /// Labels for deployed operators that have figures this round, with the tiles they stand on.
     fn heads(&self, base: f32, painter: &mut Painter) -> Vec<(UnitTile, Picture)> {
         let cfg = &self.config.widgets.heads;
-        let Some(placement) = self.board.placement().filter(|_| cfg.enabled) else {
+        if !cfg.enabled {
             return Vec::new();
-        };
-        let mut copies_by_key: HashMap<&str, usize> = HashMap::new();
-        for unit in &placement.units {
-            *copies_by_key.entry(unit.key.as_str()).or_insert(0) += 1;
         }
-        let rows: HashMap<String, capture::Row> = self
-            .board
-            .rows()
+        self.board
+            .head_targets()
             .into_iter()
-            .map(|row| (row.key.clone(), row))
-            .collect();
-        placement
-            .units
-            .iter()
-            .filter_map(|unit| {
-                let row = rows.get(&unit.key)?;
-                let copies = copies_by_key.get(unit.key.as_str()).copied().unwrap_or(1);
-                let mut picture = view::head(row, cfg, base * cfg.scale, copies, painter)?;
+            .filter_map(|(unit, row, copies)| {
+                let mut picture = view::head(&row, cfg, base * cfg.scale, copies, painter)?;
                 picture.background =
                     config::Rgba::or(&cfg.background, config::Rgba::rgb(16, 20, 24));
                 picture.opacity = (cfg.opacity * 255.0).round() as u8;
-                Some((unit.clone(), picture))
+                Some((unit, picture))
             })
             .collect()
     }

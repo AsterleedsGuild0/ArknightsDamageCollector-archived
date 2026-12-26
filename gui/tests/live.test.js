@@ -81,6 +81,7 @@ function freshSettings(overlay = {}) {
     language: 'system',
     overlay: fillOverlay(overlay),
     outputDir: '/captures',
+    collectorPath: '',
     autoUpdateOperators: false,
     operatorsUrl: '',
   };
@@ -113,13 +114,13 @@ test('a successful name update replaces fallback metadata and clears old read er
 });
 
 test('validation failures lead to the affected tab and disappear when the draft is discarded', async () => {
-  for (const [kind, tab] of [
-    ['relativeCaptureDir', 'capture'],
-    ['operatorsUrl', 'operators'],
+  for (const [kind, field, tab] of [
+    ['relativeCaptureDir', 'outputDir', 'capture'],
+    ['relativeCollectorPath', 'collectorPath', 'capture'],
+    ['operatorsUrl', 'operatorsUrl', 'operators'],
   ]) {
     const settings = freshSettings();
-    if (tab === 'capture') settings.draft.outputDir = 'relative';
-    else settings.draft.operatorsUrl = 'invalid';
+    settings.draft[field] = 'relative';
     onSave = () => {
       throw { kind };
     };
@@ -137,6 +138,7 @@ test('validation failures lead to the affected tab and disappear when the draft 
 
 for (const [kind, field, tab] of [
   ['relativeCaptureDir', 'outputDir', 'capture'],
+  ['relativeCollectorPath', 'collectorPath', 'capture'],
   ['operatorsUrl', 'operatorsUrl', 'operators'],
 ]) {
   test(kind + ' tracks only the rejected value when the field is undone', async () => {
@@ -158,7 +160,8 @@ for (const [kind, field, tab] of [
     settings.draft.overlay.keepSeconds = settings.saved.overlay.keepSeconds;
     expect(settings.dirty).toBe(false);
     expect(settings.error).toBeNull();
-    settings.draft[field] = field === 'outputDir' ? '/other' : 'https://example.org/';
+    settings.draft[field] =
+      field === 'operatorsUrl' ? 'https://example.org/' : '/other';
     expect(settings.invalidTab).toBeNull();
   });
 }

@@ -105,6 +105,15 @@ async function save() {
             :hint="t(live.isMacos ? 'live.captureDirHint' : 'settings.captureDirHint')"
             persistent-hint
           />
+          <v-text-field
+            v-if="!live.isMacos"
+            v-model="settings.draft.collectorPath"
+            class="mt-4"
+            :label="t('settings.collectorPath')"
+            :placeholder="t('settings.collectorPathPlaceholder')"
+            :hint="t('settings.collectorPathHint')"
+            persistent-hint
+          />
         </v-tabs-window-item>
 
         <v-tabs-window-item value="operators" class="pa-4">

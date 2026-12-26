@@ -393,7 +393,9 @@ impl Decoder {
             game_seconds: last.time as f64 / SECOND as f64,
             ended: true,
             estimated: last.estimated,
+            local_seat: Some(last.id.seat),
             operators: BTreeMap::new(),
+            instances: Vec::new(),
             board: None,
         })
     }
@@ -553,7 +555,9 @@ impl Decoder {
                 game_seconds: time as f64 / SECOND as f64,
                 ended: true,
                 estimated: last.estimated,
+                local_seat: Some(id.seat),
                 operators,
+                instances: Vec::new(),
                 board: None,
             }));
         }
@@ -734,7 +738,9 @@ impl Decoder {
             game_seconds: time as f64 / SECOND as f64,
             ended,
             estimated,
+            local_seat: Some(id.seat),
             operators,
+            instances: Vec::new(),
             board,
         };
         Ok(if lost {
@@ -1337,7 +1343,7 @@ impl<M: Memory> Reader<'_, M> {
             local,
             keys,
             &mut sources,
-            |key, data, height| {
+            |key, data, height, card_uid, player_index| {
                 // The tile's place is the one grid cell holding its data's index.
                 let index = tile_data.chunks_exact(8).position(|p| word64(p) == data);
                 let mut places = cells
@@ -1355,6 +1361,8 @@ impl<M: Memory> Reader<'_, M> {
                         col: (place % cols) as u32,
                         row: (place / cols) as u32,
                         height,
+                        card_uid: Some(card_uid),
+                        player_index: Some(player_index),
                     });
                 }
             },
@@ -1369,7 +1377,15 @@ impl<M: Memory> Reader<'_, M> {
             address: tiles + ARRAY_DATA,
             bytes: tile_data,
         });
-        units.sort_by(|a, b| (&a.key, a.row, a.col).cmp(&(&b.key, b.row, b.col)));
+        units.sort_by(|a, b| {
+            (&a.key, a.row, a.col, a.player_index, a.card_uid).cmp(&(
+                &b.key,
+                b.row,
+                b.col,
+                b.player_index,
+                b.card_uid,
+            ))
+        });
         Ok(Some(Placement {
             board: Board {
                 level,
@@ -1422,7 +1438,7 @@ impl<M: Memory> Reader<'_, M> {
         local: &Local,
         keys: &[(u64, Option<String>)],
         sources: &mut Vec<Record>,
-        mut place: impl FnMut(&str, u64, u32),
+        mut place: impl FnMut(&str, u64, u32, u32, u32),
     ) -> io::Result<Vec<Record>> {
         let controller = battle.identity.controller;
         let characters = field64(
@@ -1463,34 +1479,46 @@ impl<M: Memory> Reader<'_, M> {
         }
         let mut text = [0; MAX_KEY * 2];
         self.deferring(&mut held, "units changed while reading", |held| {
-            self.local_units(local, battle.side, slots, held, sources, |fields, held| {
-                let id = field64(fields, UNIT_ID);
-                let key = match keys.iter().find(|(object, _)| *object == id) {
-                    Some((_, Some(key))) => key.as_str(),
-                    // A row's key that names no operator.
-                    Some((_, None)) => return Ok(()),
-                    None => match self.operator_key(id, &mut text)? {
-                        Some(key) => key,
-                        None => return Ok(()),
-                    },
-                };
-                let tile = field64(fields, ROOT_TILE);
-                if tile == 0 {
-                    return Ok(());
-                }
-                let data = field64(
-                    &self.fields::<{ TILE_DATA as usize + 8 }>(tile, "Tile", "Torappu.Battle")?,
-                    TILE_DATA,
-                );
-                let height = field32(
-                    &self.fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
-                    HEIGHT_TYPE,
-                );
-                require(height <= 8, "invalid tile height")?;
-                place(key, data, height);
-                held.push(Record::u64(tile + TILE_DATA, data));
-                Ok(())
-            })
+            self.local_units(
+                local,
+                battle.side,
+                slots,
+                held,
+                sources,
+                |fields, card_uid, player_index, held| {
+                    let id = field64(fields, UNIT_ID);
+                    let key = match keys.iter().find(|(object, _)| *object == id) {
+                        Some((_, Some(key))) => key.as_str(),
+                        // A row's key that names no operator.
+                        Some((_, None)) => return Ok(()),
+                        None => match self.operator_key(id, &mut text)? {
+                            Some(key) => key,
+                            None => return Ok(()),
+                        },
+                    };
+                    let tile = field64(fields, ROOT_TILE);
+                    if tile == 0 {
+                        return Ok(());
+                    }
+                    let data = field64(
+                        &self.fields::<{ TILE_DATA as usize + 8 }>(
+                            tile,
+                            "Tile",
+                            "Torappu.Battle",
+                        )?,
+                        TILE_DATA,
+                    );
+                    let height = field32(
+                        &self
+                            .fields::<{ HEIGHT_TYPE as usize + 4 }>(data, "TileData", "Torappu")?,
+                        HEIGHT_TYPE,
+                    );
+                    require(height <= 8, "invalid tile height")?;
+                    place(key, data, height, card_uid, player_index);
+                    held.push(Record::u64(tile + TILE_DATA, data));
+                    Ok(())
+                },
+            )
         })?;
         Ok(held)
     }
@@ -3225,8 +3253,11 @@ mod tests {
     fn places_only_this_players_deployed_operators_and_only_during_battles() {
         let mut scene = Scene::new();
         let mut decoder = Decoder::default();
+        let first = live(&mut decoder, &scene);
+        assert_eq!(first.local_seat, Some(SEAT));
+        assert!(first.instances.is_empty());
         assert_eq!(
-            live(&mut decoder, &scene).board,
+            first.board,
             Some(Board {
                 level: "Activities/ACT3AUTOCHESS/level_act3autochess_m01".into(),
                 width: 3,
@@ -3236,6 +3267,8 @@ mod tests {
                     col: 1,
                     row: 1,
                     height: 1,
+                    card_uid: Some(40),
+                    player_index: Some(SEAT),
                 }],
                 camera: None,
             })

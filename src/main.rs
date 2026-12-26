@@ -719,7 +719,9 @@ mod tests {
             game_seconds: 1.0,
             ended,
             estimated,
+            local_seat: Some(1),
             operators,
+            instances: Vec::new(),
             board: None,
         })
     }

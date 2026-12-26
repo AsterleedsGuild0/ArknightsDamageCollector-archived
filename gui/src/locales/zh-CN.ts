@@ -200,6 +200,10 @@ const zhCN: Messages = {
     captureDirPlaceholder: '采集器默认目录',
     captureDirHint:
       '填写绝对路径；留空则使用采集器默认目录。在 Proton 下，Linux 路径会以 Z: 路径传给采集器。',
+    collectorPath: '外置采集器可执行文件',
+    collectorPathPlaceholder: '内置只读采集器',
+    collectorPathHint:
+      '可选：填写独立 JSONL v5 采集器进程的绝对路径（--collector）；留空则使用内置只读采集器。在 Proton 下，Linux 路径会以 Z: 路径传给浮窗。下次启动生效，第三方采集器的风险由用户自行承担。',
     restoreDefaults: '恢复浮窗默认配置',
     defaultsSaved: '已保存浮窗默认配置',
     unsaved: '有未保存的更改',
@@ -318,9 +322,11 @@ const zhCN: Messages = {
     readSettings: '无法读取 {path}：{detail}',
     writeSettings: '无法写入 {path}：{detail}',
     relativeCaptureDir: '记录目录必须是绝对路径。',
+    relativeCollectorPath: '外置采集器路径必须是绝对路径。',
     operatorsUrl: '自定义数据源地址必须以 https:// 开头。',
     alreadyRunning: '覆盖层已在运行。',
     overlayMissing: '无法启动覆盖层：找不到 {path}。',
+    collectorMissing: '无法启动覆盖层：找不到外置采集器 {path}。',
     gameNotRunning: '无法启动覆盖层：Arknights.exe 未运行，请先启动游戏。',
     multipleGames: '无法启动覆盖层：有多个游戏客户端在运行。',
     gameEnvironment: '无法启动覆盖层：游戏进程缺少 {variable}。',

@@ -1849,6 +1849,41 @@ mod tests {
     }
 
     #[test]
+    fn the_meter_counts_only_this_players_copies() {
+        use crate::{
+            capture::fixture::{KEY, event, frame},
+            protocol::Phase,
+        };
+        let name = |seats: &[u32]| {
+            let mut row = frame(event(1, 1, Phase::Capturing), 2.0, 120.0);
+            row["local_seat"] = 1.into();
+            let tile = row["board"]["units"][0].clone();
+            row["board"]["units"] = seats
+                .iter()
+                .map(|&seat| {
+                    let mut tile = tile.clone();
+                    tile["key"] = KEY.into();
+                    tile["player_index"] = seat.into();
+                    tile
+                })
+                .collect();
+            let mut board = Board::new(None);
+            board.observe(
+                serde_json::from_value(row).unwrap(),
+                std::time::Instant::now(),
+            );
+            let picture = meter(&board, &Config::default().widgets.meter, 1.0, &mut Fixed);
+            texts(&picture)
+                .into_iter()
+                .find(|text| text.starts_with(text::operator(KEY)))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(!name(&[1, 2]).contains('×'));
+        assert!(name(&[1, 1, 2]).ends_with(" ×2"));
+    }
+
+    #[test]
     fn each_numeric_widget_labels_estimates_without_relying_on_the_status_widget() {
         use crate::{
             capture::fixture::{event, observe},
