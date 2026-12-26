@@ -103,15 +103,18 @@ impl RoundHistory {
             .filter(|last| last.frame.round_marker == frame.round_marker);
         if let Some(last) = previous {
             // The clock can keep running after local completion while other players finish.
-            if last.frame.ended
-                && (!frame.ended
-                    || counters_carried_forward
-                    || (!last.counters_carried_forward
+            if last.frame.ended {
+                let unchanged = if counters_carried_forward {
+                    frame.instances.is_empty() || last.frame.instances == frame.instances
+                } else {
+                    !last.counters_carried_forward
                         && last.frame.estimated == frame.estimated
                         && last.frame.operators == frame.operators
-                        && last.frame.instances == frame.instances))
-            {
-                return None;
+                        && last.frame.instances == frame.instances
+                };
+                if !frame.ended || unchanged {
+                    return None;
+                }
             }
             if counters_carried_forward {
                 if !frame.ended {
@@ -407,6 +410,62 @@ mod tests {
         assert!(settled.counters_carried_forward);
         assert_eq!(settled.frame.operators, live.operators);
         assert_eq!(settled.frame.instances, [mate(950.0)]);
+    }
+
+    #[test]
+    fn instances_keep_settling_while_the_local_table_stays_empty() {
+        let mate = |physical| OperatorInstance {
+            key: "char_test".into(),
+            card_uid: 90,
+            player_index: 2,
+            counters: OperatorDamage {
+                physical,
+                arts: 0.0,
+                true_damage: 0.0,
+                elemental: 0.0,
+                healing: 0.0,
+            },
+        };
+        let live = Frame {
+            instances: vec![mate(900.0)],
+            ..frame(1, 120.0)
+        };
+        let end = |instances: Vec<OperatorInstance>| Frame {
+            ended: true,
+            operators: BTreeMap::new(),
+            instances,
+            ..live.clone()
+        };
+        // The first end has no tables at all, or already has newer instances.
+        for (first, settled) in [(vec![], 900.0), (vec![mate(950.0)], 950.0)] {
+            let mut history = RoundHistory::default();
+            history.observe(live.clone()).unwrap();
+            let carried = history.observe(end(first.clone())).unwrap();
+            assert!(carried.counters_carried_forward);
+            assert_eq!(carried.frame.instances, [mate(settled)]);
+            assert!(history.observe(end(first)).is_none());
+            assert!(history.observe(end(vec![])).is_none());
+
+            let later = history.observe(end(vec![mate(975.0)])).unwrap();
+            assert!(later.counters_carried_forward);
+            assert_eq!(later.frame.operators, live.operators);
+            assert_eq!(later.frame.instances, [mate(975.0)]);
+            assert!(history.observe(end(vec![mate(975.0)])).is_none());
+            assert!(history.observe(end(vec![])).is_none());
+
+            // The local table returns: first as a confirmation, then with a correction.
+            let mut restored = Frame {
+                ended: true,
+                instances: vec![mate(975.0)],
+                ..live.clone()
+            };
+            let confirmed = history.observe(restored.clone()).unwrap();
+            assert!(!confirmed.counters_carried_forward);
+            assert_eq!(confirmed.frame, restored);
+            assert!(history.observe(restored.clone()).is_none());
+            restored.operators.get_mut("char_test").unwrap().physical = 130.0;
+            assert_eq!(history.observe(restored.clone()).unwrap().frame, restored);
+        }
     }
 
     #[test]
