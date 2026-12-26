@@ -213,7 +213,7 @@ const en = {
     collectorPath: 'External collector executable',
     collectorPathPlaceholder: 'Built-in read-only collector',
     collectorPathHint:
-      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty for the built-in read-only collector. Takes effect on next Start; third-party collectors run at your own risk.',
+      'Optional absolute path to a separate JSONL v5 collector process (--collector); leave empty for the built-in read-only collector. Under Proton, Linux paths are passed as Z: paths. Takes effect on next Start; third-party collectors run at your own risk.',
     restoreDefaults: 'Restore overlay defaults',
     defaultsSaved: 'Overlay defaults saved',
     unsaved: 'Unsaved changes',

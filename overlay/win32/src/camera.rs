@@ -59,12 +59,17 @@ pub struct Spot {
     pub tile: f64,
 }
 
-fn calibrated(placement: &Placement) -> Option<CameraPose> {
-    let view = VIEWS.iter().find(|view| {
+/// The fixed views show this player's board or arena. Other seats' tiles can be anywhere.
+fn calibrated(placement: &Placement, local_seat: Option<u32>) -> Option<CameraPose> {
+    let local = || {
         placement
             .units
             .iter()
-            .all(|unit| view.rows.contains(&unit.row) && view.cols.contains(&unit.col))
+            .filter(|unit| unit.is_local(local_seat))
+    };
+    local().next()?;
+    let view = VIEWS.iter().find(|view| {
+        local().all(|unit| view.rows.contains(&unit.row) && view.cols.contains(&unit.col))
     })?;
     Some(CameraPose {
         position: view.position,
@@ -75,14 +80,15 @@ fn calibrated(placement: &Placement) -> Option<CameraPose> {
 }
 
 impl Camera {
+    /// `latest` is what the camera link holds for this formation. A collector that does not
+    /// publish there can send the pose with the placement, whose lifetime it shares.
     pub fn battle(
         placement: &Placement,
+        local_seat: Option<u32>,
         latest: Option<Option<CameraPose>>,
         width: i32,
         height: i32,
     ) -> Option<Self> {
-        // An absent publication cannot authorize a projection, not even the fixed view.
-        let pose = latest?;
         if placement.units.is_empty()
             || (placement.width, placement.height) != MAP
             || height <= 0
@@ -94,7 +100,13 @@ impl Camera {
         {
             return None;
         }
-        let pose = pose.or_else(|| calibrated(placement))?;
+        let pose = match latest {
+            Some(pose) => pose
+                .or(placement.camera)
+                .or_else(|| calibrated(placement, local_seat)),
+            // An absent publication cannot authorize the fixed view.
+            None => placement.camera,
+        }?;
         if !pose.valid() {
             return None;
         }
@@ -181,6 +193,7 @@ mod tests {
             width,
             height,
             units: vec![unit(row, 5)],
+            camera: None,
         }
     }
 
@@ -192,7 +205,7 @@ mod tests {
             36,
             30,
         );
-        let camera = Camera::battle(&season, Some(None), 5120, 2160).unwrap();
+        let camera = Camera::battle(&season, None, Some(None), 5120, 2160).unwrap();
         // Health bar centers found in a 5120×2160 capture of the m01 board.
         for (row, col, x, y) in [
             (30, 3, 2148.5, 816.0),
@@ -206,7 +219,7 @@ mod tests {
             assert!((240.0..280.0).contains(&spot.tile), "tile {}", spot.tile);
         }
         // The same view at another size scales with it.
-        let small = Camera::battle(&season, Some(None), 2560, 1080)
+        let small = Camera::battle(&season, None, Some(None), 2560, 1080)
             .unwrap()
             .spot(&unit(31, 4))
             .unwrap();
@@ -221,7 +234,7 @@ mod tests {
             36,
             16,
         );
-        let camera = Camera::battle(&arena, Some(None), 3199, 1349).unwrap();
+        let camera = Camera::battle(&arena, None, Some(None), 3199, 1349).unwrap();
         // Health bar centers found in a 3199×1349 capture of an arena battle.
         for (row, col, height, x, y) in [
             (15, 6, 0, 1086.0, 562.0),
@@ -265,7 +278,7 @@ mod tests {
                     ..unit(row, col)
                 })
                 .into();
-            let camera = Camera::battle(&board, Some(None), 5110, 2150).unwrap();
+            let camera = Camera::battle(&board, None, Some(None), 5110, 2150).unwrap();
             for (unit, (_, _, _, x, y)) in board.units.iter().zip(bars) {
                 let spot = camera.spot(unit).unwrap();
                 assert!((spot.x - x).abs() < 4.0 && (spot.y - y).abs() < 4.0);
@@ -278,9 +291,9 @@ mod tests {
         let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m06";
         let mut board = placement(level, 55, 36, 4);
         board.units = vec![unit(4, 39), unit(3, 5)];
-        assert!(Camera::battle(&board, Some(None), 5110, 2150).is_none());
+        assert!(Camera::battle(&board, None, Some(None), 5110, 2150).is_none());
         board.units[1] = unit(25, 29);
-        assert!(Camera::battle(&board, Some(None), 5110, 2150).is_none());
+        assert!(Camera::battle(&board, None, Some(None), 5110, 2150).is_none());
     }
 
     fn sampled(position: [f32; 3]) -> CameraPose {
@@ -306,7 +319,7 @@ mod tests {
             ([-20.000_002, -20.31, -9.26], 926.73, 274.53),
             ([-22.399_992, -19.510_002, -9.26], 1222.75, 354.51),
         ] {
-            let spot = Camera::battle(&board, Some(Some(sampled(position))), 2600, 1080)
+            let spot = Camera::battle(&board, None, Some(Some(sampled(position))), 2600, 1080)
                 .unwrap()
                 .spot(&tile)
                 .unwrap();
@@ -319,9 +332,51 @@ mod tests {
             rotation: [0.0; 4],
             ..sampled([-22.4, -19.51, -9.26])
         };
-        assert!(Camera::battle(&board, Some(Some(invalid)), 2600, 1080).is_none());
-        assert!(Camera::battle(&board, None, 2600, 1080).is_none());
-        assert!(Camera::battle(&board, Some(None), 2600, 1080).is_some());
+        assert!(Camera::battle(&board, None, Some(Some(invalid)), 2600, 1080).is_none());
+        assert!(Camera::battle(&board, None, None, 2600, 1080).is_none());
+        assert!(Camera::battle(&board, None, Some(None), 2600, 1080).is_some());
+    }
+
+    #[test]
+    fn a_frame_camera_projects_without_a_camera_link_publication() {
+        let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m01";
+        let mut board = placement(level, 55, 36, 30);
+        let pose = sampled([-22.4, -19.51, -9.26]);
+        let at = |board: &Placement, latest| {
+            Camera::battle(board, None, latest, 2600, 1080)
+                .and_then(|camera| camera.spot(&unit(30, 4)))
+        };
+        let linked = at(&board, Some(Some(pose))).unwrap();
+        assert!(at(&board, None).is_none());
+        board.camera = Some(pose);
+        assert_eq!(at(&board, None), Some(linked));
+        // It is this frame's camera, so it beats the fixed view, but not a newer publication.
+        assert_eq!(at(&board, Some(None)), Some(linked));
+        let newer = sampled([-20.000_002, -20.31, -9.26]);
+        assert_ne!(at(&board, Some(Some(newer))), Some(linked));
+        board.camera = Some(CameraPose {
+            rotation: [0.0; 4],
+            ..pose
+        });
+        assert!(at(&board, None).is_none());
+    }
+
+    #[test]
+    fn other_seats_do_not_affect_the_fixed_view() {
+        let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m01";
+        let seat = |row, col, seat| UnitTile {
+            player_index: Some(seat),
+            ..unit(row, col)
+        };
+        let mut board = placement(level, 55, 36, 30);
+        board.units = vec![seat(30, 4, 1), seat(2, 40, 2)];
+        let view = |board: &Placement, local| Camera::battle(board, local, Some(None), 2600, 1080);
+        let camera = view(&board, Some(1)).unwrap();
+        assert!(camera.spot(&board.units[0]).is_some());
+        assert!(camera.spot(&board.units[1]).is_none());
+        // No local tile, or an unknown local seat, leaves nothing to pick a view by.
+        assert!(view(&board, Some(3)).is_none());
+        assert!(view(&board, None).is_none());
     }
 
     #[test]
@@ -333,13 +388,14 @@ mod tests {
             22,
         );
         board.units = vec![unit(22, 22), unit(22, 33)];
-        assert!(Camera::battle(&board, Some(None), 1920, 1080).is_none());
+        assert!(Camera::battle(&board, None, Some(None), 1920, 1080).is_none());
         for (position, visible) in [
             ([-5.4, -11.51, -8.76], [true, false]),
             ([0.0, -12.81, -11.76], [true, true]),
             ([5.6, -11.51, -8.76], [false, true]),
         ] {
-            let camera = Camera::battle(&board, Some(Some(sampled(position))), 1920, 1080).unwrap();
+            let camera =
+                Camera::battle(&board, None, Some(Some(sampled(position))), 1920, 1080).unwrap();
             for (unit, visible) in board.units.iter().zip(visible) {
                 assert_eq!(camera.spot(unit).is_some(), visible);
             }
@@ -350,18 +406,20 @@ mod tests {
     fn places_nothing_on_unfitted_maps_rows_or_narrow_windows() {
         let level = "Activities/ACT3AUTOCHESS/level_act3autochess_m05";
         let season = placement(level, 55, 36, 31);
-        assert!(Camera::battle(&season, Some(None), 1920, 1080).is_some());
-        assert!(Camera::battle(&season, Some(None), 1920, 1200).is_none());
+        assert!(Camera::battle(&season, None, Some(None), 1920, 1080).is_some());
+        assert!(Camera::battle(&season, None, Some(None), 1920, 1200).is_none());
         let other = placement("Obt/Main/level_main_01-07", 55, 36, 31);
-        assert!(Camera::battle(&other, Some(None), 1920, 1080).is_none());
+        assert!(Camera::battle(&other, None, Some(None), 1920, 1080).is_none());
         let size = placement("Activities/ACT3AUTOCHESS/x", 40, 36, 31);
-        assert!(Camera::battle(&size, Some(None), 1920, 1080).is_none());
+        assert!(Camera::battle(&size, None, Some(None), 1920, 1080).is_none());
         // Rows no view was fitted to, a board split across two views, and an empty board.
-        assert!(Camera::battle(&placement(level, 55, 36, 25), Some(None), 1920, 1080).is_none());
+        assert!(
+            Camera::battle(&placement(level, 55, 36, 25), None, Some(None), 1920, 1080).is_none()
+        );
         let mut split = placement(level, 55, 36, 31);
         split.units.push(unit(16, 5));
-        assert!(Camera::battle(&split, Some(None), 1920, 1080).is_none());
+        assert!(Camera::battle(&split, None, Some(None), 1920, 1080).is_none());
         split.units.clear();
-        assert!(Camera::battle(&split, Some(None), 1920, 1080).is_none());
+        assert!(Camera::battle(&split, None, Some(None), 1920, 1080).is_none());
     }
 }

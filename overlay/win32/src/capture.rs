@@ -1,6 +1,8 @@
 //! Reconciles one collector child's status and snapshot pipes. Both identify the same polls
 //! by `(stream_id, sequence)`. Rows are cumulative snapshots, never deltas.
-use crate::protocol::{CameraKey, Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION, board_key};
+use crate::protocol::{
+    CameraKey, CameraPose, Event, MAX_SAMPLE_GAP_SECONDS, Phase, SCHEMA_VERSION, board_key,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -45,13 +47,17 @@ pub(crate) struct Entry {
     board: Option<Placement>,
 }
 
-/// The battle map and the tiles the player's deployed operators stand on.
+/// The battle map and the tiles deployed operators stand on. An external collector can include
+/// other seats' operators.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
     pub level: String,
     pub width: u32,
     pub height: u32,
     pub units: Vec<UnitTile>,
+    /// This frame's camera, from a collector that does not publish to the camera link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraPose>,
 }
 
 /// An operator's tile: `col` from the left and `row` from the top, and its height type.
@@ -65,6 +71,15 @@ pub struct UnitTile {
     pub card_uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_index: Option<u32>,
+}
+
+impl UnitTile {
+    /// Whether the aggregated counters, which are the local player's, include this operator.
+    /// A tile that names its seat needs a known local seat to match.
+    pub fn is_local(&self, local_seat: Option<u32>) -> bool {
+        self.player_index
+            .is_none_or(|seat| local_seat == Some(seat))
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -605,6 +620,7 @@ impl Board {
                         placement
                             .units
                             .iter()
+                            .filter(|u| u.is_local(entry.local_seat))
                             .map(|u| (u.key.as_str(), u.col, u.row, u.height)),
                     ),
                 };
@@ -1024,14 +1040,33 @@ impl Board {
         self.samples.back().is_none_or(|s| s.damage.is_empty())
     }
 
-    pub fn unit_copies(&self, key: &str) -> usize {
-        self.placement().map_or(0, |placement| {
-            placement
-                .units
-                .iter()
-                .filter(|unit| unit.key == key)
-                .count()
+    pub fn local_seat(&self) -> Option<u32> {
+        self.local_seat
+    }
+
+    /// Deployed operators whose figures the aggregated rows contain.
+    fn local_units(&self) -> impl Iterator<Item = &UnitTile> {
+        self.placement()
+            .into_iter()
+            .flat_map(|placement| &placement.units)
+            .filter(|unit| unit.is_local(self.local_seat))
+    }
+
+    /// The board to show next to the aggregated rows: without other seats or the camera.
+    fn local_placement(&self) -> Option<Placement> {
+        let placement = self.placement()?;
+        Some(Placement {
+            level: placement.level.clone(),
+            width: placement.width,
+            height: placement.height,
+            units: self.local_units().cloned().collect(),
+            camera: None,
         })
+    }
+
+    /// How many copies of an operator share its aggregated row.
+    pub fn unit_copies(&self, key: &str) -> usize {
+        self.local_units().filter(|unit| unit.key == key).count()
     }
 
     pub fn total_damage(&self) -> f64 {
@@ -1229,23 +1264,13 @@ impl Board {
         })
     }
 
-    /// Operator rows paired with their deployed tiles for head labels. Uses exact per-instance
-    /// figures when supplied for `(player_index, card_uid)` (with `copies = 1`); otherwise falls
-    /// back to aggregated local rows only for local or unattributed tiles.
+    /// Operator rows paired with their deployed tiles for head labels. A frame with per-instance
+    /// figures labels each identified tile with its own (`copies = 1`) or not at all. Otherwise
+    /// local and unattributed tiles share their operator's aggregated row.
     pub fn head_targets(&self) -> Vec<(UnitTile, Row, usize)> {
         let Some(placement) = self.placement() else {
             return Vec::new();
         };
-        let is_local = |unit: &UnitTile| match (unit.player_index, self.local_seat) {
-            (Some(seat), Some(local)) => seat == local,
-            _ => true,
-        };
-        let mut local_copies: BTreeMap<&str, usize> = BTreeMap::new();
-        for unit in &placement.units {
-            if is_local(unit) {
-                *local_copies.entry(unit.key.as_str()).or_insert(0) += 1;
-            }
-        }
         let rows: BTreeMap<String, Row> = self
             .rows()
             .into_iter()
@@ -1256,22 +1281,23 @@ impl Board {
             .iter()
             .filter_map(|unit| {
                 if let (Some(seat), Some(uid)) = (unit.player_index, unit.card_uid)
-                    && let Some(row) = self.instance_row(seat, uid)
+                    && !self.latest_instances.is_empty()
                 {
-                    return Some((unit.clone(), row, 1));
+                    // Without a record this copy has no figures yet: the aggregated row holds
+                    // its siblings' damage, and a zero would be made up.
+                    return Some((unit.clone(), self.instance_row(seat, uid)?, 1));
                 }
-                if !is_local(unit) {
+                if !unit.is_local(self.local_seat) {
                     return None;
                 }
                 let row = rows.get(&unit.key)?;
-                let copies = local_copies.get(unit.key.as_str()).copied().unwrap_or(1);
                 Some((
                     unit.clone(),
                     Row {
                         key: row.key.clone(),
                         ..*row
                     },
-                    copies,
+                    self.unit_copies(&unit.key),
                 ))
             })
             .collect()
@@ -1531,7 +1557,7 @@ fn live_snapshot(
         },
         rows,
         board: if show_rates {
-            board.placement().cloned()
+            board.local_placement()
         } else {
             None
         },
@@ -3167,6 +3193,122 @@ mod tests {
         assert!(targets.iter().all(|(u, row, copies)| {
             u.player_index == Some(1) && row.damage == 400.0 && *copies == 2
         }));
+    }
+
+    /// Two local copies and a teammate's, of one operator. Only copy 101 has dealt damage.
+    fn shared_board() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "stream_id": 1,
+            "sequence": 1,
+            "round_marker": 9,
+            "game_seconds": 4.0,
+            "ended": false,
+            "counters_carried_forward": false,
+            "estimated": false,
+            "local_seat": 1,
+            "operators": {
+                "char_103_angel": {
+                    "physical": 400.0, "arts": 0.0, "true_damage": 0.0,
+                    "elemental": 0.0, "healing": 0.0
+                }
+            },
+            "instances": [
+                {
+                    "key": "char_103_angel", "card_uid": 101, "player_index": 1,
+                    "physical": 400.0, "arts": 0.0, "true_damage": 0.0,
+                    "elemental": 0.0, "healing": 0.0
+                }
+            ],
+            "board": {
+                "level": "Activities/ACT3AUTOCHESS/level_act3autochess_m01",
+                "width": 55,
+                "height": 36,
+                "units": [
+                    { "key": "char_103_angel", "col": 3, "row": 30, "height": 0, "card_uid": 101, "player_index": 1 },
+                    { "key": "char_103_angel", "col": 4, "row": 30, "height": 0, "card_uid": 102, "player_index": 1 },
+                    { "key": "char_103_angel", "col": 40, "row": 2, "height": 0, "card_uid": 201, "player_index": 2 }
+                ]
+            }
+        })
+    }
+
+    fn observed(entry: serde_json::Value) -> Board {
+        let now = Instant::now();
+        let mut board = Board::new(None);
+        board.follow(event(1, 9, Phase::Capturing), now);
+        board.observe(serde_json::from_value(entry).unwrap(), now);
+        board
+    }
+
+    #[test]
+    fn a_copy_without_an_instance_record_never_shows_its_siblings_damage() {
+        let board = observed(shared_board());
+        let targets = board.head_targets();
+        assert_eq!(targets.len(), 1);
+        let (unit, row, copies) = &targets[0];
+        assert_eq!((unit.card_uid, row.damage, *copies), (Some(101), 400.0, 1));
+
+        // An explicit zero is a measurement.
+        let mut entry = shared_board();
+        let mut zero = entry["instances"][0].clone();
+        zero["card_uid"] = 102.into();
+        zero["physical"] = 0.0.into();
+        entry["instances"].as_array_mut().unwrap().push(zero);
+        let board = observed(entry);
+        let targets = board.head_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!((targets[1].1.damage, targets[1].2), (0.0, 1));
+    }
+
+    #[test]
+    fn only_local_tiles_count_as_copies_and_reach_the_gui() {
+        let board = observed(shared_board());
+        assert_eq!(board.unit_copies("char_103_angel"), 2);
+        let sent = snapshot(&board).board.unwrap();
+        assert!(sent.units.iter().all(|unit| unit.player_index == Some(1)));
+        assert_eq!(sent.units.len(), 2);
+        // Exact per-instance labels still need the whole board.
+        assert_eq!(board.placement().unwrap().units.len(), 3);
+    }
+
+    #[test]
+    fn tiles_of_a_named_seat_are_not_local_while_the_local_seat_is_unknown() {
+        let mut entry = shared_board();
+        entry.as_object_mut().unwrap().remove("local_seat");
+        entry.as_object_mut().unwrap().remove("instances");
+        entry["board"]["units"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("player_index");
+        let board = observed(entry);
+        let targets = board.head_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!((targets[0].0.card_uid, targets[0].2), (Some(101), 1));
+    }
+
+    #[test]
+    fn the_camera_key_covers_only_local_tiles() {
+        let key = |entry| observed(entry).keyed_placement().unwrap().0;
+        let mut alone = shared_board();
+        alone["board"]["units"].as_array_mut().unwrap().pop();
+        assert_eq!(key(shared_board()), key(alone));
+        let mut moved = shared_board();
+        moved["board"]["units"][1]["col"] = 5.into();
+        assert_ne!(key(shared_board()), key(moved));
+    }
+
+    #[test]
+    fn a_frame_camera_reaches_the_overlay_but_not_the_gui() {
+        let mut entry = shared_board();
+        entry["board"]["camera"] = serde_json::json!({
+            "position": [-22.4, -19.51, -9.26],
+            "rotation": [-0.258_819, 0.0, 0.0, 0.965_925_9],
+            "vertical_fov": 40.0
+        });
+        let board = observed(entry);
+        assert!(board.placement().unwrap().camera.is_some());
+        assert!(snapshot(&board).board.unwrap().camera.is_none());
     }
 
     #[test]

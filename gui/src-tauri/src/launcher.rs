@@ -38,7 +38,7 @@ pub struct Overlay {
     readers: live::Readers,
     /// Which of this GUI's overlays this is.
     id: u64,
-    /// Where the overlay looks for the collector it runs: next to itself.
+    /// The collector the overlay runs: the configured external one, else the one next to it.
     collector: PathBuf,
     /// The program the overlay was started with and its arguments: under Wine, the runner's
     /// `wine`, with the overlay's Windows path as the first argument.
@@ -70,11 +70,7 @@ impl Overlay {
         #[cfg(unix)]
         {
             let me = std::process::id();
-            let extra = custom_collector
-                .as_deref()
-                .and_then(|path| path.file_name())
-                .and_then(|name| name.to_str());
-            end(&|gui| gui == me || !proton::is_running(gui), extra, None)?;
+            end(&|gui| gui == me || !proton::is_running(gui), None)?;
         }
         Self::spawn(id, collector, command, feed, on_layout)
     }
@@ -179,10 +175,8 @@ impl Overlay {
         #[cfg(unix)]
         {
             let me = std::process::id();
-            let extra = self.collector.file_name().and_then(|name| name.to_str());
             end(
                 &|gui| gui == me,
-                extra,
                 status.is_none().then_some(&mut self.child),
             )?;
         }
@@ -464,17 +458,13 @@ fn command(
 /// Ends the overlays and collectors started by a GUI that `accept` takes, given its process ID,
 /// and `child`, Wine's `start.exe`, when given. Returns once all are gone.
 #[cfg(unix)]
-fn end(
-    accept: &dyn Fn(u32) -> bool,
-    extra_collector: Option<&str>,
-    mut child: Option<&mut Child>,
-) -> Result<(), Error> {
+fn end(accept: &dyn Fn(u32) -> bool, mut child: Option<&mut Child>) -> Result<(), Error> {
     use std::{thread::sleep, time::Duration};
     if let Some(child) = child.as_deref_mut() {
         child.kill().map_err(Error::stop)?;
     }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        for pid in proton::started_by(accept, extra_collector).map_err(Error::stop)? {
+        for pid in proton::started_by(accept).map_err(Error::stop)? {
             // SAFETY: Signals an overlay or collector started by a GUI that `accept` takes.
             if unsafe { libc::kill(pid, signal) } != 0 {
                 let error = io::Error::last_os_error();
@@ -488,11 +478,7 @@ fn end(
                 Some(child) => child.try_wait().map_err(Error::stop)?.is_some(),
                 None => true,
             };
-            if child_gone
-                && proton::started_by(accept, extra_collector)
-                    .map_err(Error::stop)?
-                    .is_empty()
-            {
+            if child_gone && proton::started_by(accept).map_err(Error::stop)?.is_empty() {
                 return Ok(());
             }
             sleep(Duration::from_millis(100));
@@ -631,24 +617,17 @@ mod proton {
 
     /// Overlays and collectors that a GUI accepted by `accept`, given its process ID, started.
     /// Shared Wine processes this GUI happened to start, such as `wineserver`, are not among them.
-    pub fn started_by(
-        accept: &dyn Fn(u32) -> bool,
-        extra_collector: Option<&str>,
-    ) -> io::Result<Vec<libc::pid_t>> {
+    pub fn started_by(accept: &dyn Fn(u32) -> bool) -> io::Result<Vec<libc::pid_t>> {
         Ok(processes()?
             .into_iter()
             .filter(|(_, path)| {
                 // A process that exits meanwhile, or belongs to another user, has no readable
                 // command line or environment; it is not ours to end.
                 fs::read(path.join("cmdline")).is_ok_and(|cmdline| {
-                    [
-                        Some(super::OVERLAY_EXE),
-                        Some(super::COLLECTOR_EXE),
-                        extra_collector,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|program| runs_program(&cmdline, program))
+                    [super::OVERLAY_EXE, super::COLLECTOR_EXE]
+                        .into_iter()
+                        .any(|program| runs_program(&cmdline, program))
+                        || runs_as_collector(&cmdline)
                 }) && fs::read(path.join("environ"))
                     .is_ok_and(|environ| starter(&environ).is_some_and(accept))
             })
@@ -666,6 +645,13 @@ mod proton {
                 .next()
                 .is_some_and(|name| name.eq_ignore_ascii_case(program.as_bytes()))
         })
+    }
+
+    /// Whether the process has the options the overlay gives every collector. An external one
+    /// can have any file name, and the settings may name another one by the next Start.
+    fn runs_as_collector(cmdline: &[u8]) -> bool {
+        let has = |option: &[u8]| cmdline.split(|&b| b == 0).any(|arg| arg == option);
+        has(b"--output-dir") && has(b"--sample-hz")
     }
 
     /// The GUI process ID in a process's environment.
@@ -725,6 +711,18 @@ mod proton {
             assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI_X=1\0HOME=/h\0"), None);
             assert_eq!(starter(b"ARKNIGHTS_DAMAGE_GUI=\0"), None);
             assert_eq!(starter(b""), None);
+        }
+
+        #[test]
+        fn finds_an_external_collector_whatever_its_file_name() {
+            assert!(runs_as_collector(
+                b"Z:\\opt\\mine.exe\0--output-dir\0Z:\\tmp\0--sample-hz\x0020\0--allow-uac\0"
+            ));
+            assert!(runs_as_collector(
+                b"/r/files/lib/wine/x86_64-unix/wine64\0Z:\\opt\\mine.exe\0--output-dir\0Z:\\tmp\0--sample-hz\x0020\0"
+            ));
+            assert!(!runs_as_collector(b"x.exe\0--output-dir\0Z:\\tmp\0"));
+            assert!(!runs_as_collector(b"C:\\windows\\system32\\services.exe\0"));
         }
 
         #[test]

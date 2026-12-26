@@ -117,10 +117,10 @@ bash scripts/dist-macos.sh
 | `round_marker`、`frame`、`game_seconds`、`ended` | 回合分组、游戏帧号、游戏内时间、结束标记 |
 | `counters_carried_forward` | `true` 表示结算时沿用同轮上次的有效计数。保留累计值，但不用于计算 DPS 或 HPS，也不作为后续修正帧的计算起点。 |
 | `local_seat` | 可选，已确认时为己方席位号（正整数），用于区分 `player_index` 是否属于己方 |
-| `operators` | 按干员原始键索引的五项累计计数：伤害 `physical`、`arts`、`true_damage`、`elemental`，以及治疗 `healing` |
-| `instances` | 可选，按 `(player_index, card_uid)` 唯一标识的单实例累计统计数组（含 `key`、`card_uid`、`player_index` 及同口径五项累计计数）。内置只读采集器省略此字段；当独立外置采集器进程（`--collector <exe>`）提供该字段时，干员头顶标签按单实例分别展示复数同名干员与对应席位数据 |
-| `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）、格子高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。结算时或无法一致确认干员归属和位置时省略 |
-| `board.camera` | 可选，含世界坐标 `position` [x, y, z]、Unity 四元数 `rotation` [x, y, z, w] 和以度为单位的垂直视角 `vertical_fov`。独立采集器在确认镜头有效时写入。使用浮窗时镜头通过独立通道实时传输，统计快照和归档中省略此字段。 |
+| `operators` | 己方按干员原始键索引的五项累计计数：伤害 `physical`、`arts`、`true_damage`、`elemental`，以及治疗 `healing`。不会为空：没有己方计数时，即使 `instances` 已有其他席位的数据，采集器也不写入该行；结算时若只有己方计数表消失，则沿用上次的计数，并保留较新的 `instances`。 |
+| `instances` | 可选，按 `(player_index, card_uid)` 唯一标识的单实例累计统计数组（含 `key`、`card_uid`、`player_index` 及同口径五项累计计数）。内置只读采集器省略此字段；当独立外置采集器进程（`--collector <exe>`）提供该字段时，干员头顶标签按单实例分别展示复数同名干员与对应席位数据。数组非空时，未列入其中的已部署干员不显示标签；要显示为 0，需明确写入零值 |
+| `board` | 仅战斗中出现：`level`（游戏的关卡路径）、地图的格数 `width` 和 `height`，以及 `units`：每名已部署干员一项，含 `key`、`col`（从左数）、`row`（从上数）、格子高度类型 `height`（0 为地面，1 为高台），以及可选的 `card_uid` 和 `player_index`。外置采集器可以列入其他席位的干员并标明 `player_index`；只有席位等于 `local_seat` 或未标明席位的条目算作己方。结算时或无法一致确认干员归属和位置时省略 |
+| `board.camera` | 可选，含世界坐标 `position` [x, y, z]、Unity 四元数 `rotation` [x, y, z, w] 和以度为单位的垂直视角 `vertical_fov`。独立采集器在确认镜头有效时写入。使用浮窗时，内置采集器通过独立通道实时传输镜头，统计快照和归档中省略此字段。外置采集器应在每帧中写入：两种来源都没有镜头时，干员标签保持隐藏。 |
 
 对同一轮，以最后一条快照计总伤，不对各帧累计值求和。结算期间若计数表先消失，结束帧沿用同轮最后一份有效计数并标注来源；若游戏随后提供结算修正，则记录修正。无数据、权限不足、结构不匹配都不补零。内置 Windows/Proton 采集器始终严格只读（仅 `PROCESS_VM_READ`），不记录领袖榜、队友伤害或复数同名干员的单实例伤害（客户端 `2.8.01` 在写入内存 `BattleStats` 时已按 `char_*` 键聚合）。外部采集器可作为独立进程通过 `--collector <exe>`（或采集设置中的可选外置采集器路径）输出 JSONL v5 接入；主程序不加载闭源进程内动态库，也不内置第三方二进制下载器。
 

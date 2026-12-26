@@ -93,7 +93,9 @@ impl RoundHistory {
     }
 
     pub fn observe(&mut self, mut frame: Frame) -> Option<&Observation> {
-        let counters_carried_forward = frame.operators.is_empty() && frame.instances.is_empty();
+        // Every line has local counters. Instances alone, such as another seat's first damage,
+        // wait for them, and a settlement that has only those keeps the last local counters.
+        let counters_carried_forward = frame.operators.is_empty();
         let resumed = std::mem::take(&mut self.resumed) && !frame.ended;
         let previous = self
             .last
@@ -116,7 +118,9 @@ impl RoundHistory {
                     return None;
                 }
                 frame.operators.clone_from(&last.frame.operators);
-                frame.instances.clone_from(&last.frame.instances);
+                if frame.instances.is_empty() {
+                    frame.instances.clone_from(&last.frame.instances);
+                }
                 frame.estimated = last.frame.estimated;
             }
             if !resumed
@@ -363,6 +367,46 @@ mod tests {
         assert!(empty_json.get("instances").is_none());
         assert_eq!(empty_json["board"]["units"][0]["card_uid"], 40);
         assert_eq!(empty_json["board"]["units"][0]["player_index"], 1);
+    }
+
+    #[test]
+    fn instances_alone_never_publish_a_line_without_local_counters() {
+        let mate = |physical| OperatorInstance {
+            key: "char_test".into(),
+            card_uid: 90,
+            player_index: 2,
+            counters: OperatorDamage {
+                physical,
+                arts: 0.0,
+                true_damage: 0.0,
+                elemental: 0.0,
+                healing: 0.0,
+            },
+        };
+        let mut history = RoundHistory::default();
+        let mut first = frame(1, 50.0);
+        first.operators.clear();
+        first.instances = vec![mate(900.0)];
+        assert!(history.observe(first.clone()).is_none());
+        first.ended = true;
+        assert!(history.observe(first).is_none());
+
+        let live = Frame {
+            instances: vec![mate(900.0)],
+            ..frame(1, 50.0)
+        };
+        assert!(history.observe(live.clone()).is_some());
+        let settled = history
+            .observe(Frame {
+                ended: true,
+                operators: BTreeMap::new(),
+                instances: vec![mate(950.0)],
+                ..live.clone()
+            })
+            .unwrap();
+        assert!(settled.counters_carried_forward);
+        assert_eq!(settled.frame.operators, live.operators);
+        assert_eq!(settled.frame.instances, [mate(950.0)]);
     }
 
     #[test]

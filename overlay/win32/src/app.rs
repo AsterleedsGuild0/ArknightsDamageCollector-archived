@@ -864,6 +864,7 @@ impl App {
                 .and_then(|(key, placement)| {
                     Camera::battle(
                         placement,
+                        board.local_seat(),
                         self.camera_link.latest(*key),
                         client.right - client.left,
                         client.bottom - client.top,

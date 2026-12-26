@@ -59,6 +59,8 @@ pub struct CameraKey {
     pub board: u64,
 }
 
+/// `units` are the local player's, in board order. A board can also list other seats' operators,
+/// which do not identify this player's formation.
 pub fn board_key<'a>(
     level: &str,
     width: u32,

@@ -283,9 +283,12 @@ impl Settings {
         if self.output_dir().is_some_and(|dir| !dir.is_absolute()) {
             return Err(Error::RelativeCaptureDir);
         }
-        if self
-            .collector_path()
-            .is_some_and(|path| !path.is_absolute())
+        // macOS neither shows nor uses this field, so a Windows path in copied settings must
+        // not block saving or starting there.
+        if !cfg!(target_os = "macos")
+            && self
+                .collector_path()
+                .is_some_and(|path| !path.is_absolute())
         {
             return Err(Error::RelativeCollectorPath);
         }
@@ -776,14 +779,16 @@ mod tests {
             .validate()
             .is_ok()
         );
-        assert!(matches!(
-            Settings {
-                collector_path: "--collector".into(),
-                ..Settings::default()
-            }
-            .validate(),
-            Err(Error::RelativeCollectorPath)
-        ));
+        let relative = Settings {
+            collector_path: "--collector".into(),
+            ..Settings::default()
+        }
+        .validate();
+        if cfg!(target_os = "macos") {
+            assert!(relative.is_ok());
+        } else {
+            assert!(matches!(relative, Err(Error::RelativeCollectorPath)));
+        }
         assert!(
             Settings {
                 collector_path: std::env::temp_dir()

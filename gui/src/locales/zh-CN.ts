@@ -203,7 +203,7 @@ const zhCN: Messages = {
     collectorPath: '外置采集器可执行文件',
     collectorPathPlaceholder: '内置只读采集器',
     collectorPathHint:
-      '可选：填写独立 JSONL v5 采集器进程的绝对路径（--collector）；留空则使用内置只读采集器。下次启动生效，第三方采集器的风险由用户自行承担。',
+      '可选：填写独立 JSONL v5 采集器进程的绝对路径（--collector）；留空则使用内置只读采集器。在 Proton 下，Linux 路径会以 Z: 路径传给浮窗。下次启动生效，第三方采集器的风险由用户自行承担。',
     restoreDefaults: '恢复浮窗默认配置',
     defaultsSaved: '已保存浮窗默认配置',
     unsaved: '有未保存的更改',
